@@ -16,6 +16,7 @@ Dependencies:
 
 import contextlib
 import io
+import time
 
 import numpy as np
 from stable_baselines3 import PPO
@@ -60,18 +61,26 @@ def run_sb3(seed, hparams):
     env = make_vec_env("CartPole-v1", n_envs=1, seed=seed)
     model = PPO("MlpPolicy", env, seed=seed, verbose=0, **hparams)
     cb = SolveCallback()
+    t0 = time.perf_counter()
     model.learn(total_timesteps=TOTAL_STEPS, callback=cb)
+    elapsed = time.perf_counter() - t0
     env.close()
     solved = cb.solved_at is not None
     return {"solved": solved, "episodes": cb.episodes,
-            "steps": cb.solved_at if solved else model.num_timesteps}
+            "steps": cb.solved_at if solved else model.num_timesteps,
+            "time": elapsed}
 
 
 def run_custom(seed):
     custom.SEED = seed
     custom.TOTAL_STEPS = TOTAL_STEPS
-    with contextlib.redirect_stdout(io.StringIO()):   # silence per-rollout prints
-        return custom.train()
+    custom.plot_network = lambda *args, **kwargs: None   # don't count plotting time
+    with contextlib.redirect_stdout(io.StringIO()):     # silence per-rollout prints
+        t0 = time.perf_counter()
+        result = custom.train()
+        elapsed = time.perf_counter() - t0
+    result["time"] = elapsed
+    return result
 
 
 def summarise(name, results):
@@ -80,10 +89,14 @@ def summarise(name, results):
     per_seed = ", ".join(
         f"{r['steps']:>7d}" if r["solved"] else f">{TOTAL_STEPS}" for r in results
     )
+    times = [r["time"] for r in results]
+    per_seed_time = ", ".join(f"{t:>7.1f}" for t in times)
     print(f"{name}")
     print(f"  solved {n_solved}/{len(results)} | median steps {np.median(steps):,.0f} "
           f"(unsolved counted as {TOTAL_STEPS:,})")
-    print(f"  per seed: {per_seed}\n")
+    print(f"  per seed steps:    {per_seed}")
+    print(f"  median time {np.median(times):.1f} s | total time {sum(times):.1f} s")
+    print(f"  per seed time (s): {per_seed_time}\n")
 
 
 if __name__ == "__main__":
@@ -100,11 +113,12 @@ if __name__ == "__main__":
             print(f"Running {name} | seed {seed} ...", flush=True)
             r = fn(seed)
             status = "solved" if r["solved"] else "NOT solved"
-            print(f"  {status}: {r['steps']:,} steps, {r['episodes']} episodes")
+            print(f"  {status}: {r['steps']:,} steps, {r['episodes']} episodes, "
+                  f"{r['time']:.1f} s")
             all_results[name].append(r)
         print()
 
     print("=" * 60)
-    print("SUMMARY (env steps to solve)\n")
+    print("SUMMARY (env steps and wall-clock training time)\n")
     for name, results in all_results.items():
         summarise(name, results)
