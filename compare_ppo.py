@@ -36,6 +36,44 @@ MATCHED_HPARAMS = dict(
     ent_coef=0.01, vf_coef=0.5, max_grad_norm=0.5,
 )
 
+# CartPole: 4 observations; 2 action logits + 1 value neuron
+N_IN, N_OUT = 4, 3
+
+
+# ──────────────────────────────────────────────
+# Size matching
+# ──────────────────────────────────────────────
+def sb3_param_count():
+    """Trainable parameters in SB3's default PPO MlpPolicy (actor + critic)."""
+    env = make_vec_env("CartPole-v1", n_envs=1, seed=0)
+    model = PPO("MlpPolicy", env, verbose=0, device="cpu")
+    n = sum(p.numel() for p in model.policy.parameters() if p.requires_grad)
+    env.close()
+    return n
+
+
+def spatial_param_count(n_hidden, seed):
+    """Effective trainable parameters: existing connections + biases.
+    (Masked-out entries of the weight matrices never change, so they don't count.)"""
+    rng = np.random.default_rng(seed)   # same seeding as custom.train()
+    in_pos, hid_pos, out_pos, _ = custom.make_positions(custom.GENOME, n_hidden, N_IN, N_OUT, rng)
+    net = custom.SpatialNet(in_pos, hid_pos, out_pos, rng, custom.N_STEPS)
+    n_conn = sum(int(getattr(net, "M_" + k).sum().item()) for k in ("ih", "hh", "ho", "io"))
+    return n_conn + net.b_h.numel() + net.b_o.numel()
+
+
+def calibrate_n_hidden(target, seeds):
+    """Hidden size whose mean effective parameter count (over the given seeds)
+    is closest to the target."""
+    best_n, best_count = None, None
+    for n in range(16, 1025, 4):
+        count = np.mean([spatial_param_count(n, s) for s in seeds])
+        if best_n is None or abs(count - target) < abs(best_count - target):
+            best_n, best_count = n, count
+        if count > target:            # count grows with n, so we can stop here
+            break
+    return best_n, best_count
+
 
 class SolveCallback(BaseCallback):
     """Stops training once the mean of the last 100 episodes reaches SOLVE_SCORE."""
@@ -59,7 +97,7 @@ class SolveCallback(BaseCallback):
 
 def run_sb3(seed, hparams):
     env = make_vec_env("CartPole-v1", n_envs=1, seed=seed)
-    model = PPO("MlpPolicy", env, seed=seed, verbose=0, **hparams)
+    model = PPO("MlpPolicy", env, seed=seed, verbose=0, device="cpu", **hparams)
     cb = SolveCallback()
     t0 = time.perf_counter()
     model.learn(total_timesteps=TOTAL_STEPS, callback=cb)
@@ -100,6 +138,13 @@ def summarise(name, results):
 
 
 if __name__ == "__main__":
+    target = sb3_param_count()
+    n_hidden, n_params = calibrate_n_hidden(target, SEEDS)
+    custom.N_HIDDEN = n_hidden          # train() reads N_HIDDEN from the custom module
+    print(f"SB3 MLP (actor + critic): {target:,} trainable parameters")
+    print(f"Spatial net: N_HIDDEN = {n_hidden} -> ~{n_params:,.0f} effective parameters "
+          f"(mean over seeds)\n")
+
     configs = {
         "1. SB3 PPO + MLP (default hparams)": lambda s: run_sb3(s, {}),
         "2. SB3 PPO + MLP (matched hparams)": lambda s: run_sb3(s, MATCHED_HPARAMS),
