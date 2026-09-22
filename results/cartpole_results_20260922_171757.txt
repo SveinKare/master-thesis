@@ -1,0 +1,21 @@
+Experiment: cartpole_results   (2026-09-22T17:17:56)
+Git commit: 1108935c7a3aab5c5e9b99b51799e8dae15fd956-dirty
+Environment: CartPole-v1 (solve at mean-100 >= 475), budget 200,000 steps, seeds [0, 1, 2, 3, 4]
+Network: 4 recurrent steps, p_max 1.0, length scale 0.35
+PPO: rollout=1024, epochs=10, minibatch=64, lr=0.001, gamma=0.99, gae_lambda=0.95, clip=0.2, vf_coef=0.5, ent_coef=0.01, actor_critic=shared spatial body
+
+============================================================
+SUMMARY
+
+4D (dims=4, n_hidden=48, genome={'means': [[0.0, 0.0, 0.0, 0.0]], 'stds': [[0.35, 0.35, 0.35, 0.35]], 'weights': [1.0]})
+  effective params: mean 313 (min 277, max 358)
+  solved 0/5 | median steps 200,000 (unsolved counted as 200,000)
+  per seed steps: >200,000, >200,000, >200,000, >200,000, >200,000
+  median time 413.9 s
+
+2D (dims=2, n_hidden=48, genome={'means': [[0.0, 0.0]], 'stds': [[0.35, 0.35]], 'weights': [1.0]})
+  effective params: mean 632 (min 595, max 689)
+  solved 1/5 | median steps 200,000 (unsolved counted as 200,000)
+  per seed steps: 144,500, >200,000, >200,000, >200,000, >200,000
+  median time 413.9 s
+
