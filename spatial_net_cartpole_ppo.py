@@ -40,6 +40,7 @@ GAE_LAMBDA  = 0.95
 CLIP        = 0.2       # PPO clip range
 VF_COEF     = 0.5       # weight of value loss
 ENT_COEF    = 0.01      # entropy bonus (keeps exploring)
+ENV_ID      = "CartPole-v1"   # overridden by compare_ppo.py
 SOLVE_SCORE = 475
 
 
@@ -57,7 +58,7 @@ def train():
     rng = np.random.default_rng(SEED)
     torch.manual_seed(SEED)
 
-    env = gym.make("CartPole-v1")
+    env = gym.make(ENV_ID)
     n_in = env.observation_space.shape[0]
     n_actions = env.action_space.n
 
@@ -177,7 +178,7 @@ def train():
         print(f"\nNot solved within {TOTAL_STEPS} steps (mean-100 = {np.mean(scores):.1f})")
 
     env.close()
-    return {"solved": solved, "episodes": episodes, "steps": total_steps}
+    return {"solved": solved, "episodes": episodes, "steps": total_steps, "env": ENV_ID}
 
 
 if __name__ == "__main__":
