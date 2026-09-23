@@ -1,23 +1,17 @@
 """
 Short experiments with the spatial net (custom PPO only)
 ========================================================
-Current experiment: projection-zone interface vs. the current random interface,
-CartPole-v1, 5 seeds each.
+Projection-zone interfaces are now built into spatial_net_cartpole.py, so a
+config here just overrides the settings it wants to vary:
 
-Interface options (cfg["interface"]):
-  "random"     - the original rule: every input/output connection drawn with
-                 P = p_max * exp(-distance / length_scale)
-  "projection" - each input projects to ALL hidden neurons within cfg["radius"]
-                 of a target point inside the hidden cloud, at the input's own
-                 y coordinate (topographic). Each output collects from the
-                 hidden neurons within cfg["radius"] of its own target point.
-                 cfg["min_degree"] nearest neurons are always included, so no
-                 input can end up disconnected.
+    {"name": "r0.5", "dims": 2, "n_hidden": 48, "radius": 0.5, "min_degree": 4}
 
-Hidden-to-hidden wiring, weight initialisation and PPO are unchanged.
+Keys: dims, n_hidden, radius, min_degree, length_scale, n_steps, std.
+Anything left out keeps the default from spatial_net_cartpole.py.
+Every config runs for every seed, in parallel worker processes.
 
 Requires spatial_net_cartpole.py and spatial_net_cartpole_ppo.py (latest
-versions, with ENV_ID) in the same folder.
+versions) in the same folder.
 
 Dependencies:
     pip install gymnasium torch numpy
@@ -40,12 +34,11 @@ from datetime import datetime
 import gymnasium as gym
 import numpy as np
 import torch
-import torch.nn as nn
 
-import spatial_net_cartpole as base          # SpatialNet, sample_mask, P_MAX, LENGTH_SCALE
+import spatial_net_cartpole as base          # SpatialNet + network settings
 import spatial_net_cartpole_ppo as custom
 
-EXPERIMENT_NAME = "projection_interface_cartpole"
+EXPERIMENT_NAME = "radius_sweep_cartpole"
 RESULTS_DIR     = "results"
 
 ENV_ID      = "CartPole-v1"
@@ -57,123 +50,54 @@ SEEDS       = list(range(SEED_OFFSET, SEED_OFFSET + N_SEEDS))
 N_WORKERS   = None   # None = one per available core (capped at number of runs)
 
 CONFIGS = [
-    {"name": "random-interface", "dims": 2, "n_hidden": 48, "interface": "random"},
-    {"name": "projection-zone",  "dims": 2, "n_hidden": 48, "interface": "projection",
-     "radius": 0.35, "min_degree": 4},
+    {"name": "default", "dims": 2, "n_hidden": 500},
+    {"name": "default", "dims": 3, "n_hidden": 500},
+    {"name": "default", "dims": 3, "n_hidden": 700},
 ]
 
 
-# ──────────────────────────────────────────────
-# N-dimensional genome and neuron placement
-# ──────────────────────────────────────────────
 def make_genome(dims, std=0.35):
     """One Gaussian component centred at the origin, same std on every axis."""
     return {"means": [[0.0] * dims], "stds": [[std] * dims], "weights": [1.0]}
 
 
-def make_positions_nd(dims):
-    """make_positions for `dims` dimensions. Inputs at x = -1, outputs at x = +1,
-    spread along y, other coordinates 0. For dims = 2 this matches the original
-    code exactly, including the order of random draws."""
-    def make_positions(genome, n_hidden, n_in, n_out, rng):
-        in_pos = np.zeros((n_in, dims))
-        in_pos[:, 0] = -1.0
-        in_pos[:, 1] = np.linspace(-0.6, 0.6, n_in)
-
-        out_pos = np.zeros((n_out, dims))
-        out_pos[:, 0] = 1.0
-        out_pos[:, 1] = np.linspace(-0.3, 0.3, n_out)
-
-        means = np.array(genome["means"], dtype=float)
-        stds = np.array(genome["stds"], dtype=float)
-        w = np.array(genome["weights"], dtype=float)
-        w /= w.sum()
-
-        comp = rng.choice(len(w), size=n_hidden, p=w)
-        hid_pos = rng.normal(means[comp], stds[comp])
-        return in_pos, hid_pos, out_pos, comp
-    return make_positions
+def apply_config(cfg):
+    """Overrides the network settings this config varies. Call before building a net."""
+    base.RADIUS = cfg.get("radius", base.RADIUS)
+    base.MIN_DEGREE = cfg.get("min_degree", base.MIN_DEGREE)
+    base.LENGTH_SCALE = cfg.get("length_scale", base.LENGTH_SCALE)
+    custom.GENOME = make_genome(cfg["dims"], cfg.get("std", 0.35))
+    custom.N_HIDDEN = cfg.get("n_hidden", base.N_HIDDEN)
+    custom.N_STEPS = cfg.get("n_steps", base.N_STEPS)
 
 
-# ──────────────────────────────────────────────
-# Projection-zone interface
-# ──────────────────────────────────────────────
-def zone_mask(iface_pos, hid_pos, radius, min_degree):
-    """Mask of shape (n_iface, n_hidden).
-    Each interface neuron gets a target point inside the hidden cloud: its own
-    coordinates, but with x moved to the cloud's centre (so the mapping along y
-    is topographic). It connects to every hidden neuron within `radius` of that
-    point, plus its `min_degree` nearest ones regardless of distance."""
-    targets = iface_pos.copy()
-    targets[:, 0] = hid_pos[:, 0].mean()
-    d = np.linalg.norm(hid_pos[None, :, :] - targets[:, None, :], axis=-1)
-    m = d <= radius
-    if min_degree:
-        k = min(min_degree, hid_pos.shape[0])
-        nearest = np.argsort(d, axis=1)[:, :k]
-        for i in range(len(iface_pos)):
-            m[i, nearest[i]] = True
-    return m.astype(np.float32)
-
-
-class ProjectionNet(base.SpatialNet):
-    """Same as SpatialNet, but input/output connections use projection zones
-    instead of the distance kernel. forward() is inherited unchanged."""
-
-    def __init__(self, in_pos, hid_pos, out_pos, rng, n_steps, radius, min_degree):
-        nn.Module.__init__(self)                 # deliberately skips SpatialNet.__init__
-        self.n_steps = n_steps
-        I, H, O = len(in_pos), len(hid_pos), len(out_pos)
-
-        masks = {
-            "ih": zone_mask(in_pos, hid_pos, radius, min_degree).T,   # (H, I)
-            "hh": base.sample_mask(hid_pos, hid_pos, rng, exclude_self=True),
-            "ho": zone_mask(out_pos, hid_pos, radius, min_degree),    # (O, H)
-            "io": base.sample_mask(in_pos, out_pos, rng),
-        }
-        for k, m in masks.items():
-            self.register_buffer("M_" + k, torch.tensor(np.ascontiguousarray(m)))
-
-        fan_h = np.clip(masks["ih"].sum(1) + masks["hh"].sum(1), 1, None)
-        fan_o = np.clip(masks["ho"].sum(1) + masks["io"].sum(1), 1, None)
-
-        def init(shape, fan, gain=1.0):
-            scale = torch.tensor(gain / np.sqrt(fan), dtype=torch.float32).unsqueeze(1)
-            return nn.Parameter(torch.randn(shape) * scale)
-
-        self.W_ih = init((H, I), fan_h)
-        self.W_hh = init((H, H), fan_h, gain=0.9)
-        self.W_ho = init((O, H), fan_o, gain=0.1)
-        self.W_io = init((O, I), fan_o, gain=0.1)
-        self.b_h = nn.Parameter(torch.zeros(H))
-        self.b_o = nn.Parameter(torch.zeros(O))
-
-
-def net_factory(cfg):
-    """Returns a constructor with SpatialNet's signature."""
-    if cfg.get("interface", "random") == "random":
-        return base.SpatialNet
-    radius, min_degree = cfg["radius"], cfg.get("min_degree", 0)
-
-    def factory(in_pos, hid_pos, out_pos, rng, n_steps):
-        return ProjectionNet(in_pos, hid_pos, out_pos, rng, n_steps, radius, min_degree)
-    return factory
+def effective_settings(cfg):
+    """What the network settings actually are once cfg is applied (for the record)."""
+    return {
+        "dims": cfg["dims"],
+        "n_hidden": cfg.get("n_hidden", base.N_HIDDEN),
+        "n_steps": cfg.get("n_steps", base.N_STEPS),
+        "radius": cfg.get("radius", base.RADIUS),
+        "min_degree": cfg.get("min_degree", base.MIN_DEGREE),
+        "length_scale": cfg.get("length_scale", base.LENGTH_SCALE),
+        "p_max": base.P_MAX,
+        "std": cfg.get("std", 0.35),
+    }
 
 
 def net_stats(cfg, seed, n_in, n_out):
     """Effective parameters and interface degrees for this config/seed."""
+    apply_config(cfg)
     rng = np.random.default_rng(seed)   # same seeding as custom.train()
-    in_pos, hid_pos, out_pos, _ = make_positions_nd(cfg["dims"])(
-        make_genome(cfg["dims"]), cfg["n_hidden"], n_in, n_out, rng)
-    net = net_factory(cfg)(in_pos, hid_pos, out_pos, rng, custom.N_STEPS)
+    in_pos, hid_pos, out_pos, _ = base.make_positions(
+        custom.GENOME, custom.N_HIDDEN, n_in, n_out, rng)
+    net = base.SpatialNet(in_pos, hid_pos, out_pos, rng, custom.N_STEPS)
 
-    ih = net.M_ih.numpy()      # (H, I)
-    ho = net.M_ho.numpy()      # (O, H)
     n_conn = sum(int(getattr(net, "M_" + k).sum().item()) for k in ("ih", "hh", "ho", "io"))
     return {
         "effective_params": n_conn + net.b_h.numel() + net.b_o.numel(),
-        "input_degrees": ih.sum(axis=0).astype(int).tolist(),    # per input neuron
-        "output_degrees": ho.sum(axis=1).astype(int).tolist(),   # per output neuron
+        "input_degrees": net.M_ih.numpy().sum(axis=0).astype(int).tolist(),
+        "output_degrees": net.M_ho.numpy().sum(axis=1).astype(int).tolist(),
     }
 
 
@@ -188,14 +112,11 @@ def run_spatial(cfg, seed):
     if not hasattr(custom, "ENV_ID"):
         raise RuntimeError("spatial_net_cartpole_ppo.py is outdated (no ENV_ID).")
 
+    apply_config(cfg)
     custom.SEED = seed
     custom.ENV_ID = ENV_ID
     custom.SOLVE_SCORE = SOLVE_SCORE
     custom.TOTAL_STEPS = TOTAL_STEPS
-    custom.N_HIDDEN = cfg["n_hidden"]
-    custom.GENOME = make_genome(cfg["dims"])
-    custom.make_positions = make_positions_nd(cfg["dims"])
-    custom.SpatialNet = net_factory(cfg)
     custom.plot_network = lambda *args, **kwargs: None   # plot is 2D-only
 
     with contextlib.redirect_stdout(io.StringIO()):
@@ -258,15 +179,14 @@ def setup_info(n_in, n_out, n_workers):
             "n_inputs": n_in, "n_outputs": n_out, "outputs": "action logits + 1 value neuron",
         },
         "seeds": SEEDS,
-        "configs": [dict(cfg, genome=make_genome(cfg["dims"])) for cfg in CONFIGS],
+        "configs": [dict(cfg, settings=effective_settings(cfg),
+                         genome=make_genome(cfg["dims"], cfg.get("std", 0.35)))
+                    for cfg in CONFIGS],
         "network": {
-            "n_recurrent_steps": custom.N_STEPS,
-            "p_max": base.P_MAX,
-            "length_scale": base.LENGTH_SCALE,
             "hidden_connection_rule": "P(src->dst) = p_max * exp(-distance / length_scale)",
-            "projection_rule": "input/output connects to all hidden neurons within "
-                               "radius of its target point (x = cloud centre, own y), "
-                               "plus its min_degree nearest",
+            "interface_rule": "input/output connects to all hidden neurons within radius "
+                              "of its target point (x = cloud centre, own y), plus its "
+                              "min_degree nearest",
             "input_placement": "x=-1, y in linspace(-0.6, 0.6), other coords 0",
             "output_placement": "x=+1, y in linspace(-0.3, 0.3), other coords 0",
             "init_gains": {"ih": 1.0, "hh": 0.9, "ho": 0.1, "io": 0.1},
@@ -316,8 +236,6 @@ if __name__ == "__main__":
         f"Git commit: {setup['git_commit']}",
         f"Environment: {ENV_ID} (solve at mean-100 >= {SOLVE_SCORE}), "
         f"budget {TOTAL_STEPS:,} steps, seeds {SEEDS}",
-        f"Network: {custom.N_STEPS} recurrent steps, p_max {base.P_MAX}, "
-        f"length scale {base.LENGTH_SCALE}",
         "PPO: " + ", ".join(f"{k}={v}" for k, v in setup["ppo"].items()),
         "",
         "=" * 60,
@@ -338,10 +256,7 @@ if __name__ == "__main__":
         median_time = float(np.median([r["time"] for r in runs]))
 
         lines += [
-            f"{cfg['name']} (dims={cfg['dims']}, n_hidden={cfg['n_hidden']}, "
-            f"interface={cfg.get('interface', 'random')}"
-            + (f", radius={cfg['radius']}, min_degree={cfg.get('min_degree', 0)}"
-               if cfg.get("interface") == "projection" else "") + ")",
+            f"{cfg['name']}: " + ", ".join(f"{k}={v}" for k, v in effective_settings(cfg).items()),
             f"  effective params: mean {np.mean(params):,.0f} "
             f"(min {min(params):,}, max {max(params):,})",
             f"  input fan-out:  mean {np.mean(in_deg):.1f}, min {min(in_deg)} "
@@ -355,6 +270,7 @@ if __name__ == "__main__":
         ]
         summary.append({
             "config": cfg["name"],
+            "settings": effective_settings(cfg),
             "n_solved": n_solved,
             "median_steps_unsolved_as_budget": float(np.median(steps)),
             "median_time_s": median_time,

@@ -34,6 +34,7 @@ from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.env_util import make_vec_env
 
+import spatial_net_cartpole as base          # network settings (RADIUS, LENGTH_SCALE, ...)
 import spatial_net_cartpole_ppo as custom
 
 ENV_ID      = "LunarLander-v3"   # use "LunarLander-v2" on gymnasium < 1.0
@@ -221,6 +222,8 @@ if __name__ == "__main__":
     print(f"SB3 MLP (actor + critic): {target:,} trainable parameters")
     print(f"Spatial net: N_HIDDEN = {n_hidden} -> ~{n_params:,.0f} effective parameters "
           f"(mean over seeds)")
+    print(f"Interface: projection zones, radius {base.RADIUS}, min degree {base.MIN_DEGREE} | "
+          f"hidden kernel: p_max {base.P_MAX}, length scale {base.LENGTH_SCALE}")
     print(f"Running {len(tasks)} runs on {n_workers} worker processes\n", flush=True)
 
     all_results = {config: {} for config in CONFIGS}

@@ -1,9 +1,15 @@
 """
-Spatially embedded network demo on CartPole-v1
-==============================================
-- Hidden neurons are sampled from a 2D Gaussian (mixture) defined by a "genome".
-- Input and output neurons sit at fixed positions (inputs at x=-1, outputs at x=+1).
-- A directed connection exists with probability P_MAX * exp(-distance / LENGTH_SCALE).
+Spatially embedded network (GMM-sampled neurons) + REINFORCE on CartPole-v1
+===========================================================================
+- Hidden neurons are sampled from a Gaussian (mixture) defined by a "genome".
+  The number of dimensions is taken from the genome, so 2D and 3D both work.
+- Input and output neurons sit at fixed positions (inputs at x=-1, outputs at x=+1),
+  spread along y; any further coordinates are 0.
+- Hidden-to-hidden connections are drawn with P = P_MAX * exp(-distance / LENGTH_SCALE).
+- Input and output connections use PROJECTION ZONES instead: each interface neuron
+  has a target point inside the hidden cloud at its own y (a topographic mapping)
+  and connects to every hidden neuron within RADIUS of it, plus its MIN_DEGREE
+  nearest ones so nothing can end up disconnected.
 - Hidden-to-hidden connections may form cycles, so the net is run recurrently
   for N_STEPS internal iterations per observation.
 - Topology is fixed after sampling; only weights are trained, with REINFORCE.
@@ -21,22 +27,24 @@ import torch.nn as nn
 
 # ──────────────────────────────────────────────
 # Genome (fixed here; this is what evolution would later mutate)
-# Each component = one 2D Gaussian = one 1D Gaussian per axis.
+# Each component = one Gaussian; its length sets the number of dimensions.
 # Add a second entry to each list to get two clusters.
 # ──────────────────────────────────────────────
 GENOME = {
-    "means":   [[0.0, 0.0]],     # (x, y) centre of each component
+    "means":   [[0.0, 0.0]],     # centre of each component
     "stds":    [[0.35, 0.35]],   # per-axis std of each component
     "weights": [1.0],            # mixture weights (normalised automatically)
 }
 
 N_HIDDEN     = 48
-P_MAX        = 1.0     # connection probability at distance 0
-LENGTH_SCALE = 0.35    # how quickly connection probability decays with distance
+P_MAX        = 1.0     # hidden-hidden connection probability at distance 0
+LENGTH_SCALE = 0.35    # how quickly that probability decays with distance
+RADIUS       = 0.35    # projection zone radius for input/output connections
+MIN_DEGREE   = 4       # nearest hidden neurons always included in a zone
 N_STEPS      = 4       # recurrent iterations per environment step
 
 # ──────────────────────────────────────────────
-# Training hyperparameters
+# Training hyperparameters (REINFORCE; the PPO script has its own)
 # ──────────────────────────────────────────────
 SEED         = 0
 LR           = 5e-3
@@ -49,26 +57,53 @@ SOLVE_SCORE  = 475     # CartPole-v1 solved threshold (mean over 100 episodes)
 # Development: genome -> neuron positions -> connection masks
 # ──────────────────────────────────────────────
 def make_positions(genome, n_hidden, n_in, n_out, rng):
-    in_pos = np.stack([np.full(n_in, -1.0), np.linspace(-0.6, 0.6, n_in)], axis=1)
-    out_pos = np.stack([np.full(n_out, 1.0), np.linspace(-0.3, 0.3, n_out)], axis=1)
-
     means = np.array(genome["means"], dtype=float)
     stds = np.array(genome["stds"], dtype=float)
     w = np.array(genome["weights"], dtype=float)
     w /= w.sum()
+    dims = means.shape[1]
 
-    comp = rng.choice(len(w), size=n_hidden, p=w)      # which cluster each neuron comes from
-    hid_pos = rng.normal(means[comp], stds[comp])       # sample (x, y) per neuron
+    in_pos = np.zeros((n_in, dims))
+    in_pos[:, 0] = -1.0
+    in_pos[:, 1] = np.linspace(-0.6, 0.6, n_in)
+
+    out_pos = np.zeros((n_out, dims))
+    out_pos[:, 0] = 1.0
+    out_pos[:, 1] = np.linspace(-0.3, 0.3, n_out)
+
+    comp = rng.choice(len(w), size=n_hidden, p=w)   # which cluster each neuron comes from
+    hid_pos = rng.normal(means[comp], stds[comp])   # sample a position per neuron
     return in_pos, hid_pos, out_pos, comp
 
 
 def sample_mask(src, dst, rng, exclude_self=False):
-    """Returns mask of shape (n_dst, n_src); 1 = connection src -> dst exists."""
+    """Distance-kernel wiring. Returns mask of shape (n_dst, n_src); 1 = src -> dst exists."""
     d = np.linalg.norm(dst[:, None, :] - src[None, :, :], axis=-1)
     p = P_MAX * np.exp(-d / LENGTH_SCALE)
     m = rng.random(p.shape) < p
     if exclude_self:
         np.fill_diagonal(m, False)
+    return m.astype(np.float32)
+
+
+def zone_mask(iface_pos, hid_pos, radius=None, min_degree=None):
+    """Projection-zone wiring. Returns mask of shape (n_iface, n_hidden).
+
+    Each interface neuron gets a target point inside the hidden cloud: its own
+    coordinates, with x moved to the cloud's centre. It connects to every hidden
+    neuron within `radius` of that point, plus its `min_degree` nearest ones."""
+    radius = RADIUS if radius is None else radius
+    min_degree = MIN_DEGREE if min_degree is None else min_degree
+
+    targets = iface_pos.copy()
+    targets[:, 0] = hid_pos[:, 0].mean()
+    d = np.linalg.norm(hid_pos[None, :, :] - targets[:, None, :], axis=-1)
+    m = d <= radius
+    if min_degree:
+        k = min(min_degree, hid_pos.shape[0])
+        nearest = np.argsort(d, axis=1)[:, :k]
+        for i in range(len(iface_pos)):
+            m[i, nearest[i]] = True
     return m.astype(np.float32)
 
 
@@ -82,9 +117,9 @@ class SpatialNet(nn.Module):
         I, H, O = len(in_pos), len(hid_pos), len(out_pos)
 
         masks = {
-            "ih": sample_mask(in_pos, hid_pos, rng),
+            "ih": np.ascontiguousarray(zone_mask(in_pos, hid_pos).T),   # (H, I)
             "hh": sample_mask(hid_pos, hid_pos, rng, exclude_self=True),
-            "ho": sample_mask(hid_pos, out_pos, rng),
+            "ho": zone_mask(out_pos, hid_pos),                          # (O, H)
             "io": sample_mask(in_pos, out_pos, rng),
         }
         for k, m in masks.items():
@@ -115,7 +150,7 @@ class SpatialNet(nn.Module):
         h = torch.zeros(x.shape[0], W_hh.shape[0])
         for _ in range(self.n_steps):
             h = torch.tanh(drive + h @ W_hh.T)
-        return h @ W_ho.T + x @ W_io.T + self.b_o   # action logits
+        return h @ W_ho.T + x @ W_io.T + self.b_o   # action logits (+ value, in the PPO script)
 
 
 # ──────────────────────────────────────────────
@@ -133,19 +168,22 @@ def report(net):
         reach |= new
 
     outputs_reached = ho[:, reach].any(axis=1) | io.any(axis=1)
-    inputs_used = ih.any(axis=0) | io.any(axis=0)
+    in_degree = ih.sum(axis=0)      # hidden neurons each input projects to
+    out_degree = ho.sum(axis=1)     # hidden neurons each output reads from
 
     print("Connections: in->hid %d | hid->hid %d | hid->out %d | in->out %d"
           % (ih.sum(), hh.sum(), ho.sum(), io.sum()))
+    print("Input fan-out: mean %.1f, min %d | output fan-in: mean %.1f, min %d"
+          % (in_degree.mean(), in_degree.min(), out_degree.mean(), out_degree.min()))
     print("Hidden neurons reachable from inputs: %d / %d" % (reach.sum(), len(reach)))
-    print("Inputs with any outgoing connection: %d / %d" % (inputs_used.sum(), len(inputs_used)))
     print("Outputs reachable from inputs: %d / %d" % (outputs_reached.sum(), len(outputs_reached)))
     if not outputs_reached.all():
-        print("WARNING: some outputs are unreachable. Try another SEED or a larger LENGTH_SCALE.")
+        print("WARNING: some outputs are unreachable. Try another SEED or a larger RADIUS.")
     print()
 
 
 def plot_network(net, in_pos, hid_pos, out_pos, comp, path="network.png"):
+    """Plots the first two coordinates (a projection, if the genome is 3D+)."""
     import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots(figsize=(7, 6))
@@ -179,6 +217,8 @@ def train():
     torch.manual_seed(SEED)
 
     env = gym.make("CartPole-v1")
+    env.reset(seed=SEED)
+
     n_in = env.observation_space.shape[0]
     n_out = env.action_space.n
 
@@ -195,7 +235,7 @@ def train():
     scores = deque(maxlen=100)
 
     for ep in range(1, MAX_EPISODES + 1):
-        obs, _ = env.reset(seed=SEED if ep == 1 else None)
+        obs, _ = env.reset()
         logps, rewards = [], []
         done = False
 
