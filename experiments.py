@@ -6,7 +6,11 @@ config here just overrides the settings it wants to vary:
 
     {"name": "r0.5", "dims": 2, "n_hidden": 48, "radius": 0.5, "min_degree": 4}
 
-Keys: dims, n_hidden, radius, min_degree, length_scale, n_steps, std.
+Keys: dims, n_hidden, radius, min_degree, length_scale, n_steps, std,
+divisive_norm, pool_sigma, norm_sigma, critic ("mlp" or "shared"), obs_norm,
+genome, policy ("spatial" or "mlp").
+A config with a "genome" key uses that genome as-is (any number of
+components); otherwise a one-component genome is built from dims and std.
 Anything left out keeps the default from spatial_net_cartpole.py.
 Every config runs for every seed, in parallel worker processes.
 
@@ -38,7 +42,7 @@ import torch
 import spatial_net_cartpole as base          # SpatialNet + network settings
 import spatial_net_cartpole_ppo as custom
 
-EXPERIMENT_NAME = "radius_sweep_cartpole"
+EXPERIMENT_NAME = "critic_mode_cartpole"
 RESULTS_DIR     = "results"
 
 ENV_ID      = "CartPole-v1"
@@ -50,9 +54,8 @@ SEEDS       = list(range(SEED_OFFSET, SEED_OFFSET + N_SEEDS))
 N_WORKERS   = None   # None = one per available core (capped at number of runs)
 
 CONFIGS = [
-    {"name": "default", "dims": 2, "n_hidden": 500},
-    {"name": "default", "dims": 3, "n_hidden": 500},
-    {"name": "default", "dims": 3, "n_hidden": 700},
+    {"name": "mlp-critic",    "dims": 2, "critic": "mlp"},
+    {"name": "shared-critic", "dims": 2, "critic": "shared"},
 ]
 
 
@@ -61,20 +64,35 @@ def make_genome(dims, std=0.35):
     return {"means": [[0.0] * dims], "stds": [[std] * dims], "weights": [1.0]}
 
 
+def config_genome(cfg):
+    """The genome this config uses: an explicit one if given, else one component."""
+    if "genome" in cfg:
+        return cfg["genome"]
+    return make_genome(cfg["dims"], cfg.get("std", 0.35))
+
+
 def apply_config(cfg):
     """Overrides the network settings this config varies. Call before building a net."""
     base.RADIUS = cfg.get("radius", base.RADIUS)
     base.MIN_DEGREE = cfg.get("min_degree", base.MIN_DEGREE)
     base.LENGTH_SCALE = cfg.get("length_scale", base.LENGTH_SCALE)
-    custom.GENOME = make_genome(cfg["dims"], cfg.get("std", 0.35))
+    base.DIVISIVE_NORM = cfg.get("divisive_norm", base.DIVISIVE_NORM)
+    base.POOL_SIGMA = cfg.get("pool_sigma", base.POOL_SIGMA)
+    base.NORM_SIGMA = cfg.get("norm_sigma", base.NORM_SIGMA)
+    custom.CRITIC_MODE = cfg.get("critic", "mlp")
+    custom.POLICY_MODE = cfg.get("policy", "spatial")
+    custom.OBS_NORM = cfg.get("obs_norm", custom.OBS_NORM)
+    custom.GENOME = config_genome(cfg)
     custom.N_HIDDEN = cfg.get("n_hidden", base.N_HIDDEN)
     custom.N_STEPS = cfg.get("n_steps", base.N_STEPS)
 
 
 def effective_settings(cfg):
     """What the network settings actually are once cfg is applied (for the record)."""
+    genome = config_genome(cfg)
     return {
-        "dims": cfg["dims"],
+        "dims": len(genome["means"][0]),
+        "n_components": len(genome["means"]),
         "n_hidden": cfg.get("n_hidden", base.N_HIDDEN),
         "n_steps": cfg.get("n_steps", base.N_STEPS),
         "radius": cfg.get("radius", base.RADIUS),
@@ -82,12 +100,23 @@ def effective_settings(cfg):
         "length_scale": cfg.get("length_scale", base.LENGTH_SCALE),
         "p_max": base.P_MAX,
         "std": cfg.get("std", 0.35),
+        "divisive_norm": cfg.get("divisive_norm", base.DIVISIVE_NORM),
+        "pool_sigma": cfg.get("pool_sigma", base.POOL_SIGMA),
+        "norm_sigma": cfg.get("norm_sigma", base.NORM_SIGMA),
+        "critic": cfg.get("critic", "mlp"),
+        "policy": cfg.get("policy", "spatial"),
+        "obs_norm": cfg.get("obs_norm", custom.OBS_NORM),
     }
 
 
-def net_stats(cfg, seed, n_in, n_out):
+def net_stats(cfg, seed, n_in, n_actions):
     """Effective parameters and interface degrees for this config/seed."""
     apply_config(cfg)
+    if cfg.get("policy", "spatial") == "mlp":
+        mlp = custom.make_mlp(n_in, n_actions, custom.POLICY_WIDTH, out_gain=0.01)
+        return {"effective_params": sum(p.numel() for p in mlp.parameters()),
+                "input_degrees": [], "output_degrees": []}
+    n_out = n_actions + (1 if cfg.get("critic", "mlp") == "shared" else 0)
     rng = np.random.default_rng(seed)   # same seeding as custom.train()
     in_pos, hid_pos, out_pos, _ = base.make_positions(
         custom.GENOME, custom.N_HIDDEN, n_in, n_out, rng)
@@ -167,7 +196,7 @@ def to_jsonable(obj):
     return str(obj)
 
 
-def setup_info(n_in, n_out, n_workers):
+def setup_info(n_in, n_actions, n_workers):
     return {
         "experiment": EXPERIMENT_NAME,
         "timestamp": datetime.now().isoformat(timespec="seconds"),
@@ -176,11 +205,11 @@ def setup_info(n_in, n_out, n_workers):
             "env_id": ENV_ID, "solve_score": SOLVE_SCORE,
             "solve_criterion": "mean return over last 100 episodes >= solve_score",
             "total_steps_budget": TOTAL_STEPS,
-            "n_inputs": n_in, "n_outputs": n_out, "outputs": "action logits + 1 value neuron",
+            "n_inputs": n_in, "n_actions": n_actions,
+            "outputs": "action logits (+ 1 value neuron when critic is shared)",
         },
         "seeds": SEEDS,
-        "configs": [dict(cfg, settings=effective_settings(cfg),
-                         genome=make_genome(cfg["dims"], cfg.get("std", 0.35)))
+        "configs": [dict(cfg, settings=effective_settings(cfg), genome=config_genome(cfg))
                     for cfg in CONFIGS],
         "network": {
             "hidden_connection_rule": "P(src->dst) = p_max * exp(-distance / length_scale)",
@@ -195,7 +224,8 @@ def setup_info(n_in, n_out, n_workers):
             "rollout": custom.ROLLOUT, "epochs": custom.EPOCHS, "minibatch": custom.MINIBATCH,
             "lr": custom.LR, "gamma": custom.GAMMA, "gae_lambda": custom.GAE_LAMBDA,
             "clip": custom.CLIP, "vf_coef": custom.VF_COEF, "ent_coef": custom.ENT_COEF,
-            "actor_critic": "shared spatial body",
+            "critic_note": f"mlp = separate {custom.CRITIC_WIDTH}x{custom.CRITIC_WIDTH} "
+                           f"tanh MLP; shared = extra value neuron on the spatial net",
         },
         "system": {
             "python": platform.python_version(), "platform": platform.platform(),
@@ -210,7 +240,7 @@ def setup_info(n_in, n_out, n_workers):
 # ──────────────────────────────────────────────
 if __name__ == "__main__":
     env = gym.make(ENV_ID)
-    n_in, n_out = env.observation_space.shape[0], env.action_space.n + 1
+    n_in, n_actions = env.observation_space.shape[0], env.action_space.n
     env.close()
 
     tasks = [(i, seed) for i in range(len(CONFIGS)) for seed in SEEDS]
@@ -230,7 +260,7 @@ if __name__ == "__main__":
                   f"{r['episodes']} episodes, {r['time']:.1f} s", flush=True)
             results[i][seed] = r
 
-    setup = setup_info(n_in, n_out, n_workers)
+    setup = setup_info(n_in, n_actions, n_workers)
     lines = [
         f"Experiment: {EXPERIMENT_NAME}   ({setup['timestamp']})",
         f"Git commit: {setup['git_commit']}",
@@ -245,11 +275,11 @@ if __name__ == "__main__":
     summary = []
     for i, cfg in enumerate(CONFIGS):
         runs = [results[i][s] for s in SEEDS]
-        stats = [net_stats(cfg, s, n_in, n_out) for s in SEEDS]
+        stats = [net_stats(cfg, s, n_in, n_actions) for s in SEEDS]
         steps = [r["steps"] if r["solved"] else TOTAL_STEPS for r in runs]
         params = [st["effective_params"] for st in stats]
-        in_deg = [d for st in stats for d in st["input_degrees"]]
-        out_deg = [d for st in stats for d in st["output_degrees"]]
+        in_deg = [d for st in stats for d in st["input_degrees"]] or [0]    # MLP: n/a
+        out_deg = [d for st in stats for d in st["output_degrees"]] or [0]
         per_seed = ", ".join(
             f"{r['steps']:>7,d}" if r["solved"] else f">{TOTAL_STEPS:,}" for r in runs)
         n_solved = sum(r["solved"] for r in runs)

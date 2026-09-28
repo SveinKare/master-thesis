@@ -12,6 +12,10 @@ Spatially embedded network (GMM-sampled neurons) + REINFORCE on CartPole-v1
   nearest ones so nothing can end up disconnected.
 - Hidden-to-hidden connections may form cycles, so the net is run recurrently
   for N_STEPS internal iterations per observation.
+- Optional divisive normalisation: each neuron's drive is divided by the pooled
+  drive of its spatial neighbours, response = drive / (NORM_SIGMA + pooled).
+  Pooling weights fall off as a Gaussian of distance (width POOL_SIGMA), so the
+  same geometry that decides the wiring also decides the normalisation pool.
 - Topology is fixed after sampling; only weights are trained, with REINFORCE.
 
 Dependencies:
@@ -31,8 +35,10 @@ import torch.nn as nn
 # Add a second entry to each list to get two clusters.
 # ──────────────────────────────────────────────
 GENOME = {
-    "means":   [[0.0, 0.0]],     # centre of each component
-    "stds":    [[0.35, 0.35]],   # per-axis std of each component
+    "means":   [[0.0, 0.0],
+                ],     # centre of each component
+    "stds":    [[0.35, 0.35],
+                ],   # per-axis std of each component
     "weights": [1.0],            # mixture weights (normalised automatically)
 }
 
@@ -42,6 +48,10 @@ LENGTH_SCALE = 0.35    # how quickly that probability decays with distance
 RADIUS       = 0.35    # projection zone radius for input/output connections
 MIN_DEGREE   = 4       # nearest hidden neurons always included in a zone
 N_STEPS      = 4       # recurrent iterations per environment step
+
+DIVISIVE_NORM = True   # divisive normalisation of the hidden drive
+POOL_SIGMA    = 0.35   # spatial width of the normalisation pool
+NORM_SIGMA    = 1.0    # semi-saturation constant in the denominator
 
 # ──────────────────────────────────────────────
 # Training hyperparameters (REINFORCE; the PPO script has its own)
@@ -86,6 +96,16 @@ def sample_mask(src, dst, rng, exclude_self=False):
     return m.astype(np.float32)
 
 
+def pool_weights(hid_pos, pool_sigma=None):
+    """Row-normalised Gaussian pooling weights over hidden neurons: P[i, j] is how
+    much neuron j contributes to the pool that divides neuron i. Includes self."""
+    pool_sigma = POOL_SIGMA if pool_sigma is None else pool_sigma
+    d = np.linalg.norm(hid_pos[:, None, :] - hid_pos[None, :, :], axis=-1)
+    w = np.exp(-(d ** 2) / (2 * pool_sigma ** 2))
+    w /= w.sum(axis=1, keepdims=True)
+    return w.astype(np.float32)
+
+
 def zone_mask(iface_pos, hid_pos, radius=None, min_degree=None):
     """Projection-zone wiring. Returns mask of shape (n_iface, n_hidden).
 
@@ -125,6 +145,10 @@ class SpatialNet(nn.Module):
         for k, m in masks.items():
             self.register_buffer("M_" + k, torch.tensor(m))
 
+        self.divisive = DIVISIVE_NORM
+        self.norm_sigma = NORM_SIGMA
+        self.register_buffer("P", torch.tensor(pool_weights(hid_pos)))
+
         # Scale initial weights by each neuron's actual fan-in
         fan_h = np.clip(masks["ih"].sum(1) + masks["hh"].sum(1), 1, None)
         fan_o = np.clip(masks["ho"].sum(1) + masks["io"].sum(1), 1, None)
@@ -149,7 +173,11 @@ class SpatialNet(nn.Module):
         drive = x @ W_ih.T + self.b_h
         h = torch.zeros(x.shape[0], W_hh.shape[0])
         for _ in range(self.n_steps):
-            h = torch.tanh(drive + h @ W_hh.T)
+            z = drive + h @ W_hh.T
+            if self.divisive:
+                pooled = z.abs() @ self.P.T          # local activity around each neuron
+                z = z / (self.norm_sigma + pooled)
+            h = torch.tanh(z)
         return h @ W_ho.T + x @ W_io.T + self.b_o   # action logits (+ value, in the PPO script)
 
 
