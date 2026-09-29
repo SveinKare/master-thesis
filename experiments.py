@@ -118,9 +118,9 @@ def net_stats(cfg, seed, n_in, n_actions):
                 "input_degrees": [], "output_degrees": []}
     n_out = n_actions + (1 if cfg.get("critic", "mlp") == "shared" else 0)
     rng = np.random.default_rng(seed)   # same seeding as custom.train()
-    in_pos, hid_pos, out_pos, _ = base.make_positions(
+    in_pos, hid_pos, out_pos, comp = base.make_positions(
         custom.GENOME, custom.N_HIDDEN, n_in, n_out, rng)
-    net = base.SpatialNet(in_pos, hid_pos, out_pos, rng, custom.N_STEPS)
+    net = base.SpatialNet(in_pos, hid_pos, out_pos, rng, custom.N_STEPS, comp=comp)
 
     n_conn = sum(int(getattr(net, "M_" + k).sum().item()) for k in ("ih", "hh", "ho", "io"))
     return {

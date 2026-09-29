@@ -9,7 +9,10 @@ Spatially embedded network (GMM-sampled neurons) + REINFORCE on CartPole-v1
 - Input and output connections use PROJECTION ZONES instead: each interface neuron
   has a target point inside the hidden cloud at its own y (a topographic mapping)
   and connects to every hidden neuron within RADIUS of it, plus its MIN_DEGREE
-  nearest ones so nothing can end up disconnected.
+  nearest ones so nothing can end up disconnected. ZONE_TARGET sets the target's
+  x coordinate: "centroid" uses the centre of all hidden neurons (which falls in
+  the gap between separated clusters); "nearest_cluster" uses the centre of the
+  cluster closest to the interface neuron.
 - Hidden-to-hidden connections may form cycles, so the net is run recurrently
   for N_STEPS internal iterations per observation.
 - Optional divisive normalisation: each neuron's drive is divided by the pooled
@@ -35,10 +38,8 @@ import torch.nn as nn
 # Add a second entry to each list to get two clusters.
 # ──────────────────────────────────────────────
 GENOME = {
-    "means":   [[0.0, 0.0],
-                ],     # centre of each component
-    "stds":    [[0.35, 0.35],
-                ],   # per-axis std of each component
+    "means":   [[0.0, 0.0]],     # centre of each component
+    "stds":    [[0.35, 0.35]],   # per-axis std of each component
     "weights": [1.0],            # mixture weights (normalised automatically)
 }
 
@@ -47,6 +48,7 @@ P_MAX        = 1.0     # hidden-hidden connection probability at distance 0
 LENGTH_SCALE = 0.35    # how quickly that probability decays with distance
 RADIUS       = 0.35    # projection zone radius for input/output connections
 MIN_DEGREE   = 4       # nearest hidden neurons always included in a zone
+ZONE_TARGET  = "centroid"   # "centroid" or "nearest_cluster" (see docstring)
 N_STEPS      = 4       # recurrent iterations per environment step
 
 DIVISIVE_NORM = True   # divisive normalisation of the hidden drive
@@ -106,17 +108,34 @@ def pool_weights(hid_pos, pool_sigma=None):
     return w.astype(np.float32)
 
 
-def zone_mask(iface_pos, hid_pos, radius=None, min_degree=None):
-    """Projection-zone wiring. Returns mask of shape (n_iface, n_hidden).
+def zone_targets(iface_pos, hid_pos, comp=None, mode=None):
+    """Target point inside the hidden cloud for each interface neuron: its own
+    coordinates, with x moved to either the centre of all hidden neurons
+    ("centroid") or the centre of the cluster nearest to it ("nearest_cluster")."""
+    mode = ZONE_TARGET if mode is None else mode
+    targets = iface_pos.copy()
+    if mode == "centroid":
+        targets[:, 0] = hid_pos[:, 0].mean()
+    elif mode == "nearest_cluster":
+        if comp is None:
+            raise ValueError("ZONE_TARGET='nearest_cluster' needs cluster labels (comp)")
+        labels = np.unique(comp)                      # skips clusters with no neurons
+        centres = np.array([hid_pos[comp == c].mean(axis=0) for c in labels])
+        d = np.linalg.norm(iface_pos[:, None, :] - centres[None, :, :], axis=-1)
+        targets[:, 0] = centres[d.argmin(axis=1), 0]
+    else:
+        raise ValueError(f"Unknown ZONE_TARGET {mode!r}")
+    return targets
 
-    Each interface neuron gets a target point inside the hidden cloud: its own
-    coordinates, with x moved to the cloud's centre. It connects to every hidden
-    neuron within `radius` of that point, plus its `min_degree` nearest ones."""
+
+def zone_mask(iface_pos, hid_pos, radius=None, min_degree=None, comp=None):
+    """Projection-zone wiring. Returns mask of shape (n_iface, n_hidden).
+    Each interface neuron connects to every hidden neuron within `radius` of its
+    target point (see zone_targets), plus its `min_degree` nearest ones."""
     radius = RADIUS if radius is None else radius
     min_degree = MIN_DEGREE if min_degree is None else min_degree
 
-    targets = iface_pos.copy()
-    targets[:, 0] = hid_pos[:, 0].mean()
+    targets = zone_targets(iface_pos, hid_pos, comp)
     d = np.linalg.norm(hid_pos[None, :, :] - targets[:, None, :], axis=-1)
     m = d <= radius
     if min_degree:
@@ -131,15 +150,17 @@ def zone_mask(iface_pos, hid_pos, radius=None, min_degree=None):
 # The network
 # ──────────────────────────────────────────────
 class SpatialNet(nn.Module):
-    def __init__(self, in_pos, hid_pos, out_pos, rng, n_steps):
+    def __init__(self, in_pos, hid_pos, out_pos, rng, n_steps, comp=None):
+        """comp: cluster label per hidden neuron (from make_positions); only
+        needed when ZONE_TARGET = "nearest_cluster"."""
         super().__init__()
         self.n_steps = n_steps
         I, H, O = len(in_pos), len(hid_pos), len(out_pos)
 
         masks = {
-            "ih": np.ascontiguousarray(zone_mask(in_pos, hid_pos).T),   # (H, I)
+            "ih": np.ascontiguousarray(zone_mask(in_pos, hid_pos, comp=comp).T),   # (H, I)
             "hh": sample_mask(hid_pos, hid_pos, rng, exclude_self=True),
-            "ho": zone_mask(out_pos, hid_pos),                          # (O, H)
+            "ho": zone_mask(out_pos, hid_pos, comp=comp),                          # (O, H)
             "io": sample_mask(in_pos, out_pos, rng),
         }
         for k, m in masks.items():
@@ -251,7 +272,7 @@ def train():
     n_out = env.action_space.n
 
     in_pos, hid_pos, out_pos, comp = make_positions(GENOME, N_HIDDEN, n_in, n_out, rng)
-    net = SpatialNet(in_pos, hid_pos, out_pos, rng, N_STEPS)
+    net = SpatialNet(in_pos, hid_pos, out_pos, rng, N_STEPS, comp=comp)
 
     report(net)
     try:

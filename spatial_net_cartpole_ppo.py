@@ -135,7 +135,7 @@ def train():
 
     if POLICY_MODE == "spatial":
         in_pos, hid_pos, out_pos, comp = make_positions(GENOME, N_HIDDEN, n_in, n_out, rng)
-        net = SpatialNet(in_pos, hid_pos, out_pos, rng, N_STEPS)
+        net = SpatialNet(in_pos, hid_pos, out_pos, rng, N_STEPS, comp=comp)
     else:
         net = make_mlp(n_in, n_actions, POLICY_WIDTH, out_gain=0.01)
     critic = None if shared else make_critic(n_in)

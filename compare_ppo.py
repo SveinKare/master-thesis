@@ -48,7 +48,7 @@ RESULTS_DIR = "results"
 
 ENV_ID      = "LunarLander-v3"   # use "LunarLander-v2" on gymnasium < 1.0
 SOLVE_SCORE = 200
-TOTAL_STEPS = 150_000
+TOTAL_STEPS = 500_000
 N_SEEDS     = 5
 SEED_OFFSET = 0
 SEEDS       = list(range(SEED_OFFSET, SEED_OFFSET + N_SEEDS))
@@ -69,7 +69,7 @@ MATCHED_HPARAMS = dict(
 CONFIGS = {
     "sb3":        "1. SB3 PPO + MLP",
     "custom_mlp": "2. Custom PPO + MLP (control)",
-    #"spatial":    "3. Custom PPO + spatial net",
+    "spatial":    "3. Custom PPO + spatial net",
 }
 
 
@@ -107,8 +107,8 @@ def spatial_param_count(n_hidden, seed, n_in, n_out):
     """Effective trainable parameters: existing connections + biases.
     (Masked-out entries of the weight matrices never change, so they don't count.)"""
     rng = np.random.default_rng(seed)   # same seeding as custom.train()
-    in_pos, hid_pos, out_pos, _ = custom.make_positions(custom.GENOME, n_hidden, n_in, n_out, rng)
-    net = custom.SpatialNet(in_pos, hid_pos, out_pos, rng, custom.N_STEPS)
+    in_pos, hid_pos, out_pos, comp = custom.make_positions(custom.GENOME, n_hidden, n_in, n_out, rng)
+    net = custom.SpatialNet(in_pos, hid_pos, out_pos, rng, custom.N_STEPS, comp=comp)
     n_conn = sum(int(getattr(net, "M_" + k).sum().item()) for k in ("ih", "hh", "ho", "io"))
     return n_conn + net.b_h.numel() + net.b_o.numel()
 

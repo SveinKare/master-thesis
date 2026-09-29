@@ -1,6 +1,8 @@
 """
 Random genome sweep
 ===================
+Choose the environment with PRESET below ("cartpole" or "lunarlander").
+
 Question: does the genome space have structure that evolution could use?
 
 Samples N_GENOMES random genomes, trains each with the custom PPO (spatial
@@ -46,13 +48,35 @@ import spatial_net_cartpole as base
 import spatial_net_cartpole_ppo as custom
 from experiments import available_cores, git_commit, init_worker, to_jsonable
 
-EXPERIMENT_NAME = "genome_sweep_cartpole"
-RESULTS_DIR     = "results"
+RESULTS_DIR = "results"
 
-ENV_ID           = "CartPole-v1"
-TOTAL_STEPS      = 50_000    # short runs: we compare genomes, not solve the task
-N_GENOMES        = 30
-SEEDS_PER_GENOME = 3         # needed to separate genome effects from seed noise
+# Pick a preset. CartPole reproduces the first sweep (ICC 0.00: too easy for the
+# genome to matter); LunarLander is the harder test of whether it does.
+PRESET = "lunarlander"
+PRESETS = {
+    "cartpole": dict(
+        env_id="CartPole-v1", total_steps=50_000, n_genomes=30, seeds_per_genome=3,
+        n_hidden=48, zone_target="centroid",
+    ),
+    "lunarlander": dict(
+        env_id="LunarLander-v3",          # "LunarLander-v2" on gymnasium < 1.0
+        total_steps=150_000, n_genomes=15, seeds_per_genome=3,
+        # Set this to the N_HIDDEN compare_ppo.py printed for LunarLander, so the
+        # sweep uses the network size that was validated against the baseline.
+        n_hidden=96,
+        # Sampled genomes have 1-3 clusters; centroid targeting puts zones in the
+        # gap between separated clusters (see cluster_zone_test.py).
+        zone_target="nearest_cluster",
+    ),
+}
+_P = PRESETS[PRESET]
+
+EXPERIMENT_NAME  = f"genome_sweep_{PRESET}"
+ENV_ID           = _P["env_id"]
+TOTAL_STEPS      = _P["total_steps"]    # short runs: we compare genomes, not solve the task
+N_GENOMES        = _P["n_genomes"]
+SEEDS_PER_GENOME = _P["seeds_per_genome"]   # needed to separate genome effects from seed noise
+ZONE_TARGET      = _P["zone_target"]
 GENOME_SEED      = 12345     # seeds the genome sampler (reproducible sweep)
 N_WORKERS        = None      # None = one per available core (capped at number of runs)
 
@@ -60,7 +84,7 @@ N_WORKERS        = None      # None = one per available core (capped at number o
 # Genome prior: the ranges genomes are sampled from
 # ──────────────────────────────────────────────
 DIMS           = 2
-N_HIDDEN       = 48
+N_HIDDEN       = _P["n_hidden"]
 MAX_COMPONENTS = 3
 MEAN_RANGE     = 0.5            # component means ~ Uniform(-0.5, 0.5) per axis
 STD_RANGE      = (0.1, 0.6)     # per-axis stds, log-uniform
@@ -90,6 +114,7 @@ def apply_spec(spec):
     """Sets module-level network settings for this genome. Call before building a net."""
     base.RADIUS = spec["radius"]
     base.LENGTH_SCALE = spec["length_scale"]
+    base.ZONE_TARGET = ZONE_TARGET
     custom.GENOME = spec["genome"]
     custom.N_HIDDEN = N_HIDDEN
     custom.POLICY_MODE = "spatial"
@@ -131,8 +156,8 @@ def net_stats(spec, seed, n_in, n_actions):
     """Builds the exact network a run with this genome/seed trains, and measures it."""
     apply_spec(spec)
     rng = np.random.default_rng(seed)   # same seeding as custom.train()
-    in_pos, hid_pos, out_pos, _ = base.make_positions(spec["genome"], N_HIDDEN, n_in, n_actions, rng)
-    net = base.SpatialNet(in_pos, hid_pos, out_pos, rng, custom.N_STEPS)
+    in_pos, hid_pos, out_pos, comp = base.make_positions(spec["genome"], N_HIDDEN, n_in, n_actions, rng)
+    net = base.SpatialNet(in_pos, hid_pos, out_pos, rng, custom.N_STEPS, comp=comp)
     n_conn = sum(int(getattr(net, "M_" + k).sum().item()) for k in ("ih", "hh", "ho", "io"))
     in_deg = net.M_ih.numpy().sum(axis=0)
     return {
@@ -261,6 +286,7 @@ if __name__ == "__main__":
         f"{ENV_ID}, {TOTAL_STEPS:,} steps per run, {N_GENOMES} genomes x {SEEDS_PER_GENOME} seeds, "
         f"wall time {wall/60:.1f} min",
         f"Fixed: n_hidden={N_HIDDEN}, dims={DIMS}, n_steps={custom.N_STEPS}, "
+        f"zone_target={ZONE_TARGET}, "
         f"divisive_norm={base.DIVISIVE_NORM}, min_degree={base.MIN_DEGREE}, "
         f"critic={custom.CRITIC_MODE}, obs_norm={custom.OBS_NORM}",
         "",
@@ -310,7 +336,9 @@ if __name__ == "__main__":
                 "prior": {"dims": DIMS, "n_hidden": N_HIDDEN, "max_components": MAX_COMPONENTS,
                           "mean_range": MEAN_RANGE, "std_range": STD_RANGE,
                           "radius_range": RADIUS_RANGE, "length_range": LENGTH_RANGE},
+                "preset": PRESET,
                 "fixed": {"n_steps": custom.N_STEPS, "divisive_norm": base.DIVISIVE_NORM,
+                          "zone_target": ZONE_TARGET, "n_hidden": N_HIDDEN,
                           "min_degree": base.MIN_DEGREE, "p_max": base.P_MAX,
                           "critic": custom.CRITIC_MODE, "obs_norm": custom.OBS_NORM,
                           "ppo": {"lr": custom.LR, "rollout": custom.ROLLOUT,
