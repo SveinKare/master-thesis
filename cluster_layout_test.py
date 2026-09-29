@@ -9,12 +9,19 @@ Two clusters placed along the input -> output axis, with different spreads:
   equal-medium        two medium clusters: tests whether the asymmetry matters at all,
                       as opposed to simply having two separated regions
 
-Inputs sit at x = -1 and outputs at x = +1, so the clusters coincide with the
-interfaces. Zones use nearest-cluster targeting, so inputs project into the left
-cluster and outputs read from the right one. The two cluster centres are 2 apart,
-where the hidden-hidden connection probability is ~0.3%, so any input -> output
-path must bridge the gap through the clusters' tails. The network statistics
-measure that bridge (inter-cluster connections, reachable outputs).
+Under region-based wiring, each cluster is a region. In every two-region
+condition the left region is sensory (in_aff 1, out_aff 0) and the right region
+is motor (in_aff 0, out_aff 1). Regions connect through explicit topographic
+projections: a strong feedforward pathway left -> right (1.0) and a weaker
+feedback pathway right -> left (0.3). Distance between the regions no longer
+matters for their wiring; what differs between conditions is each region's
+spread, which sets how densely it is wired internally.
+
+Conduction delays: every layout runs twice, with delays off and on. With delays,
+the regions' physical separation matters again: at CONDUCTION_SPEED 0.5, the
+2-unit gap between the sensory and motor regions costs about 4 iterations. Both
+arms use N_STEPS = 8 recurrent iterations so delayed signals can arrive, and so
+the comparison isn't confounded by different iteration counts.
 
 Learning speed: each run records its learning curve, and mean return is reported
 over the first EARLY_WINDOWS steps as well as the full budget, from the SAME runs.
@@ -57,37 +64,56 @@ SEED_OFFSET   = 0
 SEEDS         = list(range(SEED_OFFSET, SEED_OFFSET + N_SEEDS))
 N_WORKERS     = None
 N_HIDDEN      = 48
-ZONE_TARGET   = "nearest_cluster"
+N_STEPS       = 8          # both delay arms (delays need time to arrive)
 N_BOOTSTRAP   = 10_000
 
 TIGHT, BROAD, MEDIUM = 0.10, 0.50, 0.30
 
-CONDITIONS = [
-    {"name": "single-centre",
-     "genome": {"means": [[0.0, 0.0]], "stds": [[0.35, 0.35]], "weights": [1.0]}},
-    {"name": "tight-in/broad-out",
-     "genome": {"means": [[-1.0, 0.0], [1.0, 0.0]],
-                "stds": [[TIGHT, TIGHT], [BROAD, BROAD]], "weights": [0.5, 0.5]}},
-    {"name": "broad-in/tight-out",
-     "genome": {"means": [[-1.0, 0.0], [1.0, 0.0]],
-                "stds": [[BROAD, BROAD], [TIGHT, TIGHT]], "weights": [0.5, 0.5]}},
-    {"name": "equal-medium",
-     "genome": {"means": [[-1.0, 0.0], [1.0, 0.0]],
-                "stds": [[MEDIUM, MEDIUM], [MEDIUM, MEDIUM]], "weights": [0.5, 0.5]}},
+# Shared by every two-region condition: left = sensory, right = motor,
+# strong feedforward projection, weak feedback, full local wiring in each region.
+TWO_REGION_WIRING = {
+    "proj":    [[1.0, 1.0],     # left -> left, left -> right
+                [0.3, 1.0]],    # right -> left, right -> right
+    "in_aff":  [1.0, 0.0],
+    "out_aff": [0.0, 1.0],
+}
+
+
+def two_regions(left_std, right_std):
+    return {"means": [[-1.0, 0.0], [1.0, 0.0]],
+            "stds": [[left_std, left_std], [right_std, right_std]],
+            "weights": [0.5, 0.5], **TWO_REGION_WIRING}
+
+
+LAYOUTS = [
+    ("single-centre", {"means": [[0.0, 0.0]], "stds": [[0.35, 0.35]], "weights": [1.0],
+                       "proj": [[1.0]], "in_aff": [1.0], "out_aff": [1.0]}),
+    ("tight-in/broad-out", two_regions(TIGHT, BROAD)),
+    ("broad-in/tight-out", two_regions(BROAD, TIGHT)),
+    ("equal-medium",       two_regions(MEDIUM, MEDIUM)),
 ]
 
+# Every layout with delays off and on
+CONDITIONS = [{"name": f"{layout}{'+delay' if delays else ''}", "layout": layout,
+               "genome": genome, "delays": delays}
+              for layout, genome in LAYOUTS for delays in (False, True)]
+
 # (label, A, B) -> mean(A) - mean(B)
-CONTRASTS = [
-    ("tight-in/broad-out vs single-centre", "tight-in/broad-out", "single-centre"),
-    ("broad-in/tight-out vs single-centre", "broad-in/tight-out", "single-centre"),
-    ("equal-medium vs single-centre",       "equal-medium",       "single-centre"),
-    ("tight-in/broad-out vs mirrored",      "tight-in/broad-out", "broad-in/tight-out"),
-    ("tight-in/broad-out vs equal-medium",  "tight-in/broad-out", "equal-medium"),
-]
+CONTRASTS = (
+    # Does adding delays change each layout?
+    [(f"delay effect: {layout}", f"{layout}+delay", layout) for layout, _ in LAYOUTS]
+    # Do layouts differ from each other once distance costs time?
+    + [("tight-in/broad-out vs mirrored (+delay)", "tight-in/broad-out+delay",
+        "broad-in/tight-out+delay"),
+       ("equal-medium vs single-centre (+delay)", "equal-medium+delay", "single-centre+delay"),
+       ("tight-in/broad-out vs mirrored (no delay)", "tight-in/broad-out",
+        "broad-in/tight-out")]
+)
 
 
 def apply_condition(cond):
-    base.ZONE_TARGET = ZONE_TARGET
+    base.DELAYS = cond["delays"]
+    custom.N_STEPS = N_STEPS
     custom.GENOME = cond["genome"]
     custom.N_HIDDEN = N_HIDDEN
     custom.POLICY_MODE = "spatial"
@@ -137,44 +163,14 @@ def run_condition(cond, seed):
 # Network statistics
 # ──────────────────────────────────────────────
 def net_stats(cond, seed, n_in, n_actions):
-    """Builds the exact network a run with this condition/seed trains, and measures it,
-    including how well the two clusters are bridged."""
+    """Builds the exact network a run with this condition/seed trains, and measures
+    it, including how many connections run between the regions."""
     apply_condition(cond)
     rng = np.random.default_rng(seed)   # same seeding as custom.train()
-    in_pos, hid_pos, out_pos, comp = base.make_positions(cond["genome"], N_HIDDEN, n_in, n_actions, rng)
-    net = base.SpatialNet(in_pos, hid_pos, out_pos, rng, custom.N_STEPS, comp=comp)
-
-    ih = net.M_ih.numpy().astype(bool)   # (H, I)
-    hh = net.M_hh.numpy().astype(bool)   # (H_dst, H_src)
-    ho = net.M_ho.numpy().astype(bool)   # (O, H)
-    io = net.M_io.numpy().astype(bool)
-
-    # Hidden neurons reachable from the inputs, and outputs reachable through them
-    reach = ih.any(axis=1)
-    while True:
-        new = hh[:, reach].any(axis=1) & ~reach
-        if not new.any():
-            break
-        reach |= new
-    outputs_reached = ho[:, reach].any(axis=1) | io.any(axis=1)
-
-    # Connections running between different clusters (both directions)
-    between = comp[:, None] != comp[None, :]
-    inter = int((hh & between).sum())
-
-    n_conn = int(ih.sum() + hh.sum() + ho.sum() + io.sum())
-    in_deg = ih.sum(axis=0)
-    return {
-        "effective_params": n_conn + net.b_h.numel() + net.b_o.numel(),
-        "hidden_connections": int(hh.sum()),
-        "inter_cluster_connections": inter,
-        "mean_input_fanout": float(in_deg.mean()),
-        "min_input_fanout": int(in_deg.min()),
-        "mean_output_fanin": float(ho.sum(axis=1).mean()),
-        "hidden_reachable": int(reach.sum()),
-        "outputs_reachable": int(outputs_reached.sum()),
-        "n_outputs": int(len(outputs_reached)),
-    }
+    net = base.build_network(cond["genome"], N_HIDDEN, n_in, n_actions, rng, custom.N_STEPS)[0]
+    s = base.net_summary(net)
+    s["inter_cluster_connections"] = s["between_region_connections"]
+    return s
 
 
 # ──────────────────────────────────────────────
@@ -241,7 +237,7 @@ if __name__ == "__main__":
             c, s = futures[future]
             r = future.result()
             runs[c][s] = r
-            print(f"[{i:3d}/{len(tasks)}] {CONDITIONS[c]['name']:20s} seed {s}: "
+            print(f"[{i:3d}/{len(tasks)}] {CONDITIONS[c]['name']:26s} seed {s}: "
                   + ", ".join(f"{w // 1000}k {r['window_means'][w]:6.1f}" for w in EARLY_WINDOWS),
                   flush=True)
     wall = time.perf_counter() - t_start
@@ -259,27 +255,31 @@ if __name__ == "__main__":
         f"Experiment: {EXPERIMENT_NAME}   ({datetime.now().isoformat(timespec='seconds')})",
         f"Git commit: {git_commit()}",
         f"{ENV_ID}, {TOTAL_STEPS:,} steps per run, seeds {SEEDS}, wall time {wall/60:.1f} min",
-        f"n_hidden={N_HIDDEN}, zone_target={ZONE_TARGET}, radius={base.RADIUS}, "
+        f"n_hidden={N_HIDDEN}, region wiring: topo_sigma={base.TOPO_SIGMA}, "
         f"length_scale={base.LENGTH_SCALE}, min_degree={base.MIN_DEGREE}, "
         f"stds: tight {TIGHT}, medium {MEDIUM}, broad {BROAD}",
+        f"two-region wiring: {TWO_REGION_WIRING}",
+        f"n_steps={N_STEPS} (both arms), conduction_speed={base.CONDUCTION_SPEED}, "
+        f"max_delay={base.MAX_DELAY}",
         "",
         "=" * 78,
         "NETWORK STRUCTURE (mean over seeds)",
         "",
-        f"  {'condition':20s} {'params':>7s} {'inter-cl':>9s} {'in fan-out':>11s} "
-        f"{'(min)':>6s} {'hidden reach':>13s} {'outputs reach':>14s}",
+        f"  {'condition':26s} {'params':>7s} {'inter-cl':>9s} {'in fan-out':>11s} "
+        f"{'(min)':>6s} {'hidden reach':>13s} {'latency':>8s} {'outputs in time':>16s}",
     ]
     cond_summary = {}
     for name in names:
         st = stats[name]
         avg = lambda k: float(np.mean([x[k] for x in st]))
         n_out = st[0]["n_outputs"]
-        full_reach = sum(x["outputs_reachable"] == n_out for x in st)
+        full_reach = sum(x["outputs_reachable_in_time"] == n_out for x in st)
+        lat = [x["min_output_latency"] for x in st if x["min_output_latency"] is not None]
         lines.append(
-            f"  {name:20s} {avg('effective_params'):7.0f} {avg('inter_cluster_connections'):9.1f} "
+            f"  {name:26s} {avg('effective_params'):7.0f} {avg('inter_cluster_connections'):9.1f} "
             f"{avg('mean_input_fanout'):11.1f} {min(x['min_input_fanout'] for x in st):6d} "
-            f"{avg('hidden_reachable'):8.1f}/{N_HIDDEN:<4d} "
-            f"{full_reach:>6d}/{len(st)} seeds")
+            f"{avg('hidden_reachable'):8.1f}/{N_HIDDEN:<4d} {np.mean(lat):8.1f} "
+            f"{full_reach:>8d}/{len(st)} seeds")
         cond_summary[name] = {
             "structure": {k: avg(k) for k in ("effective_params", "hidden_connections",
                                               "inter_cluster_connections", "mean_input_fanout",
@@ -287,8 +287,9 @@ if __name__ == "__main__":
             "seeds_with_all_outputs_reachable": full_reach,
             "windows": {},
         }
-    lines += ["  inter-cl = hidden connections between different clusters; "
-              "outputs reach = seeds where every output is reachable from the inputs", ""]
+    lines += ["  inter-cl = hidden connections between regions; latency = earliest iteration",
+              f"  input information can reach an output (read at iteration {N_STEPS + 1});",
+              "  outputs in time = seeds where every output can receive input information", ""]
 
     for w in EARLY_WINDOWS:
         lines += ["=" * 78, f"MEAN RETURN OVER THE FIRST {w:,} STEPS (95% bootstrap CI)", ""]
@@ -296,7 +297,7 @@ if __name__ == "__main__":
             vals = perf(name, w)
             m, ci = float(np.mean(vals)), bootstrap_ci(vals, boot_rng)
             cond_summary[name]["windows"][w] = {"mean": m, "ci": ci}
-            lines.append(f"  {name:20s} {m:6.1f}  [{ci[0]:6.1f}, {ci[1]:6.1f}]  "
+            lines.append(f"  {name:26s} {m:6.1f}  [{ci[0]:6.1f}, {ci[1]:6.1f}]  "
                          f"(CI width {ci[1] - ci[0]:5.1f})")
         lines += ["", "  Contrasts (difference in mean return, 95% CI):"]
         for label, a, b in CONTRASTS:
@@ -305,7 +306,7 @@ if __name__ == "__main__":
             verdict = "detected" if (ci[0] > 0 or ci[1] < 0) else "not distinguishable from 0"
             cond_summary.setdefault("_contrasts", {}).setdefault(w, []).append(
                 {"label": label, "diff": diff, "ci": ci, "verdict": verdict})
-            lines.append(f"    {label:38s} {diff:+6.1f}  [{ci[0]:+6.1f}, {ci[1]:+6.1f}]  {verdict}")
+            lines.append(f"    {label:42s} {diff:+6.1f}  [{ci[0]:+6.1f}, {ci[1]:+6.1f}]  {verdict}")
         lines.append("")
 
     lines += [
@@ -326,9 +327,11 @@ if __name__ == "__main__":
     with open(out_base + ".json", "w", encoding="utf-8") as f:
         json.dump({
             "setup": {"env_id": ENV_ID, "total_steps": TOTAL_STEPS, "windows": EARLY_WINDOWS,
-                      "seeds": SEEDS, "n_hidden": N_HIDDEN, "zone_target": ZONE_TARGET,
-                      "radius": base.RADIUS, "length_scale": base.LENGTH_SCALE,
-                      "min_degree": base.MIN_DEGREE, "n_steps": custom.N_STEPS,
+                      "seeds": SEEDS, "n_hidden": N_HIDDEN,
+                      "topo_sigma": base.TOPO_SIGMA, "length_scale": base.LENGTH_SCALE,
+                      "n_steps": N_STEPS, "conduction_speed": base.CONDUCTION_SPEED,
+                      "max_delay": base.MAX_DELAY,
+                      "min_degree": base.MIN_DEGREE,
                       "divisive_norm": base.DIVISIVE_NORM, "critic": custom.CRITIC_MODE,
                       "obs_norm": custom.OBS_NORM, "conditions": CONDITIONS,
                       "git_commit": git_commit()},

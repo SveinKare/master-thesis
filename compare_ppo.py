@@ -41,7 +41,7 @@ from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.env_util import make_vec_env
 from stable_baselines3.common.vec_env import VecNormalize
 
-import spatial_net_cartpole as base          # network settings (RADIUS, LENGTH_SCALE, ...)
+import spatial_net_cartpole as base          # network settings (TOPO_SIGMA, LENGTH_SCALE, ...)
 import spatial_net_cartpole_ppo as custom
 
 RESULTS_DIR = "results"
@@ -107,10 +107,8 @@ def spatial_param_count(n_hidden, seed, n_in, n_out):
     """Effective trainable parameters: existing connections + biases.
     (Masked-out entries of the weight matrices never change, so they don't count.)"""
     rng = np.random.default_rng(seed)   # same seeding as custom.train()
-    in_pos, hid_pos, out_pos, comp = custom.make_positions(custom.GENOME, n_hidden, n_in, n_out, rng)
-    net = custom.SpatialNet(in_pos, hid_pos, out_pos, rng, custom.N_STEPS, comp=comp)
-    n_conn = sum(int(getattr(net, "M_" + k).sum().item()) for k in ("ih", "hh", "ho", "io"))
-    return n_conn + net.b_h.numel() + net.b_o.numel()
+    net = base.build_network(custom.GENOME, n_hidden, n_in, n_out, rng, custom.N_STEPS)[0]
+    return base.net_summary(net)["effective_params"]
 
 
 def calibrate_n_hidden(target, seeds, n_in, n_out):
@@ -275,9 +273,9 @@ if __name__ == "__main__":
             "the same spatial net (shared body, extra value neuron)"
             if custom.CRITIC_MODE == "shared"
             else f"separate {custom.CRITIC_WIDTH}x{custom.CRITIC_WIDTH} tanh MLP"),
-        f"Interface: projection zones, radius {base.RADIUS}, min degree {base.MIN_DEGREE} | "
-        f"hidden kernel: p_max {base.P_MAX}, length scale {base.LENGTH_SCALE} | "
-        f"divisive norm: {base.DIVISIVE_NORM}",
+        f"Wiring: region-based, {len(custom.GENOME['means'])} region(s), "
+        f"topo sigma {base.TOPO_SIGMA}, length scale {base.LENGTH_SCALE}, "
+        f"min degree {base.MIN_DEGREE} | divisive norm: {base.DIVISIVE_NORM}",
         f"Recurrent steps: {custom.N_STEPS} | observation normalisation: "
         f"{custom.OBS_NORM} (clip {custom.OBS_CLIP}), applied to both methods",
         "PPO: " + ", ".join(f"{k}={v}" for k, v in MATCHED_HPARAMS.items()),
@@ -336,8 +334,8 @@ if __name__ == "__main__":
                 "critic_mode": custom.CRITIC_MODE,
                 "obs_norm": custom.OBS_NORM, "obs_clip": custom.OBS_CLIP,
                 "ppo": MATCHED_HPARAMS,
-                "network": {"radius": base.RADIUS, "min_degree": base.MIN_DEGREE,
-                            "length_scale": base.LENGTH_SCALE, "p_max": base.P_MAX,
+                "network": {"genome": custom.GENOME, "topo_sigma": base.TOPO_SIGMA,
+                            "min_degree": base.MIN_DEGREE, "length_scale": base.LENGTH_SCALE,
                             "divisive_norm": base.DIVISIVE_NORM,
                             "pool_sigma": base.POOL_SIGMA, "norm_sigma": base.NORM_SIGMA,
                             "n_steps": custom.N_STEPS},

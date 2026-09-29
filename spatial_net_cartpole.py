@@ -1,25 +1,42 @@
 """
-Spatially embedded network (GMM-sampled neurons) + REINFORCE on CartPole-v1
-===========================================================================
-- Hidden neurons are sampled from a Gaussian (mixture) defined by a "genome".
-  The number of dimensions is taken from the genome, so 2D and 3D both work.
-- Input and output neurons sit at fixed positions (inputs at x=-1, outputs at x=+1),
-  spread along y; any further coordinates are 0.
-- Hidden-to-hidden connections are drawn with P = P_MAX * exp(-distance / LENGTH_SCALE).
-- Input and output connections use PROJECTION ZONES instead: each interface neuron
-  has a target point inside the hidden cloud at its own y (a topographic mapping)
-  and connects to every hidden neuron within RADIUS of it, plus its MIN_DEGREE
-  nearest ones so nothing can end up disconnected. ZONE_TARGET sets the target's
-  x coordinate: "centroid" uses the centre of all hidden neurons (which falls in
-  the gap between separated clusters); "nearest_cluster" uses the centre of the
-  cluster closest to the interface neuron.
-- Hidden-to-hidden connections may form cycles, so the net is run recurrently
-  for N_STEPS internal iterations per observation.
-- Optional divisive normalisation: each neuron's drive is divided by the pooled
-  drive of its spatial neighbours, response = drive / (NORM_SIGMA + pooled).
-  Pooling weights fall off as a Gaussian of distance (width POOL_SIGMA), so the
-  same geometry that decides the wiring also decides the normalisation pool.
-- Topology is fixed after sampling; only weights are trained, with REINFORCE.
+Spatially embedded network with region-based wiring
+===================================================
+Development: genome -> neuron positions -> regions -> connections.
+
+- Hidden neurons are sampled from a Gaussian mixture defined by the genome. Each
+  mixture component is a REGION: its neurons share an identity, and the number
+  of dimensions is taken from the genome.
+- Within a region, neurons connect locally by physical distance:
+      P(i -> j) = proj[k][k] * exp(-distance / LENGTH_SCALE)
+  so tight regions are densely interconnected and broad ones sparsely.
+- Between regions k -> l, connections follow a TOPOGRAPHIC projection:
+      P(i -> j) = proj[k][l] * exp(-|z_i - z_j|^2 / (2 * TOPO_SIGMA^2))
+  where z is a neuron's position relative to its own region (standardised by
+  the region's mean and std). Neighbours in the source region connect to
+  neighbours in the target region, however far apart the regions are.
+- Inputs and outputs are mapped topographically into the regions too, scaled by
+  each region's input affinity (in_aff) and output affinity (out_aff), so the
+  genome decides which regions are sensory and which are motor. Every input and
+  output is guaranteed at least MIN_DEGREE connections.
+- Hidden connections may form cycles, so the net is run recurrently for N_STEPS
+  internal iterations per observation, with optional divisive normalisation
+  pooled over physically nearby neurons.
+- Optional conduction delays (DELAYS): a connection of physical length d delivers
+  its signal ceil(d / CONDUCTION_SPEED) iterations later (between 1 and MAX_DELAY),
+  so distant neurons and regions work with older information. This makes the
+  forward pass itself depend on where neurons are. With DELAYS off every delay is
+  1 and the forward pass is the plain recurrent update. Because the hidden state
+  resets every environment step, delayed signals must arrive within N_STEPS
+  iterations; net_summary reports whether the outputs are reachable in time.
+- Topology is fixed after development; only weights are trained.
+
+Genome fields (per region k, K regions):
+    means[k], stds[k]  placement (one value per dimension)
+    weights[k]         share of the hidden neurons
+    proj[k][l]         projection strength from region k to region l (K x K)
+    in_aff[k]          how strongly region k receives the inputs
+    out_aff[k]         how strongly region k drives the outputs
+proj, in_aff and out_aff are optional; complete_genome() fills defaults.
 
 Dependencies:
     pip install gymnasium torch numpy matplotlib
@@ -34,22 +51,31 @@ import torch.nn as nn
 
 # ──────────────────────────────────────────────
 # Genome (fixed here; this is what evolution would later mutate)
-# Each component = one Gaussian; its length sets the number of dimensions.
-# Add a second entry to each list to get two clusters.
 # ──────────────────────────────────────────────
 GENOME = {
-    "means":   [[0.0, 0.0]],     # centre of each component
-    "stds":    [[0.35, 0.35]],   # per-axis std of each component
-    "weights": [1.0],            # mixture weights (normalised automatically)
+    "means":   [[0.0, 0.0]],
+    "stds":    [[0.35, 0.35]],
+    "weights": [1.0],
+    "proj":    [[1.0]],
+    "in_aff":  [1.0],
+    "out_aff": [1.0],
 }
 
+# Defaults used by complete_genome() for genomes that omit the region fields
+DEFAULT_PROJ_WITHIN  = 1.0
+DEFAULT_PROJ_BETWEEN = 0.5
+DEFAULT_AFFINITY     = 1.0
+
 N_HIDDEN     = 48
-P_MAX        = 1.0     # hidden-hidden connection probability at distance 0
-LENGTH_SCALE = 0.35    # how quickly that probability decays with distance
-RADIUS       = 0.35    # projection zone radius for input/output connections
-MIN_DEGREE   = 4       # nearest hidden neurons always included in a zone
-ZONE_TARGET  = "centroid"   # "centroid" or "nearest_cluster" (see docstring)
+LENGTH_SCALE = 0.35    # within-region local wiring: decay with physical distance
+TOPO_SIGMA   = 0.7     # between-region/interface wiring: precision of the topographic map,
+                       # in units of region std (smaller = more point-to-point)
+MIN_DEGREE   = 4       # every input/output gets at least this many connections
 N_STEPS      = 4       # recurrent iterations per environment step
+
+DELAYS           = False   # conduction delays proportional to connection length
+CONDUCTION_SPEED = 0.5     # distance a signal travels per iteration
+MAX_DELAY        = 4       # longest delay, in iterations (also caps the cost)
 
 DIVISIVE_NORM = True   # divisive normalisation of the hidden drive
 POOL_SIGMA    = 0.35   # spatial width of the normalisation pool
@@ -62,13 +88,35 @@ SEED         = 0
 LR           = 5e-3
 GAMMA        = 0.99
 MAX_EPISODES = 1500
-SOLVE_SCORE  = 475     # CartPole-v1 solved threshold (mean over 100 episodes)
+SOLVE_SCORE  = 475
 
 
 # ──────────────────────────────────────────────
-# Development: genome -> neuron positions -> connection masks
+# Genome handling
+# ──────────────────────────────────────────────
+def complete_genome(genome):
+    """Returns a copy with proj / in_aff / out_aff filled in if missing, and checks shapes."""
+    g = {k: v for k, v in genome.items()}
+    k = len(g["means"])
+    if "proj" not in g:
+        g["proj"] = [[DEFAULT_PROJ_WITHIN if a == b else DEFAULT_PROJ_BETWEEN
+                      for b in range(k)] for a in range(k)]
+    g.setdefault("in_aff", [DEFAULT_AFFINITY] * k)
+    g.setdefault("out_aff", [DEFAULT_AFFINITY] * k)
+
+    if not (len(g["stds"]) == len(g["weights"]) == len(g["in_aff"]) == len(g["out_aff"]) == k):
+        raise ValueError("Genome lists must all have one entry per region")
+    if np.array(g["proj"]).shape != (k, k):
+        raise ValueError(f"proj must be {k}x{k}")
+    return g
+
+
+# ──────────────────────────────────────────────
+# Development: genome -> positions
 # ──────────────────────────────────────────────
 def make_positions(genome, n_hidden, n_in, n_out, rng):
+    """Samples hidden positions and region labels. Input/output positions are only
+    used for plotting; their wiring is topographic, not positional."""
     means = np.array(genome["means"], dtype=float)
     stds = np.array(genome["stds"], dtype=float)
     w = np.array(genome["weights"], dtype=float)
@@ -83,24 +131,95 @@ def make_positions(genome, n_hidden, n_in, n_out, rng):
     out_pos[:, 0] = 1.0
     out_pos[:, 1] = np.linspace(-0.3, 0.3, n_out)
 
-    comp = rng.choice(len(w), size=n_hidden, p=w)   # which cluster each neuron comes from
-    hid_pos = rng.normal(means[comp], stds[comp])   # sample a position per neuron
+    comp = rng.choice(len(w), size=n_hidden, p=w)   # region of each hidden neuron
+    hid_pos = rng.normal(means[comp], stds[comp])
     return in_pos, hid_pos, out_pos, comp
 
 
-def sample_mask(src, dst, rng, exclude_self=False):
-    """Distance-kernel wiring. Returns mask of shape (n_dst, n_src); 1 = src -> dst exists."""
-    d = np.linalg.norm(dst[:, None, :] - src[None, :, :], axis=-1)
-    p = P_MAX * np.exp(-d / LENGTH_SCALE)
+# ──────────────────────────────────────────────
+# Development: positions -> connections
+# ──────────────────────────────────────────────
+def region_coords(hid_pos, comp, genome):
+    """Each hidden neuron's position relative to its own region, in units of the
+    region's std. This is the coordinate system topographic maps are drawn in."""
+    means = np.array(genome["means"], dtype=float)
+    stds = np.array(genome["stds"], dtype=float)
+    return (hid_pos - means[comp]) / stds[comp]
+
+
+def interface_coords(n, dims):
+    """Topographic coordinates for inputs/outputs: spread evenly along the second
+    axis (-1 .. 1), centred on every other axis."""
+    z = np.zeros((n, dims))
+    if n > 1:
+        z[:, 1] = np.linspace(-1.0, 1.0, n)
+    return z
+
+
+def topo_kernel(za, zb, sigma=None):
+    """Gaussian similarity of topographic coordinates, shape (len(za), len(zb))."""
+    sigma = TOPO_SIGMA if sigma is None else sigma
+    d2 = ((za[:, None, :] - zb[None, :, :]) ** 2).sum(axis=-1)
+    return np.exp(-d2 / (2 * sigma ** 2))
+
+
+def hidden_mask(hid_pos, comp, genome, rng):
+    """Hidden -> hidden connections, shape (n_dst, n_src).
+    Within a region: local, by physical distance. Between regions: topographic,
+    scaled by the projection strength from the source region to the target region."""
+    proj = np.array(genome["proj"], dtype=float)
+    same_region = comp[:, None] == comp[None, :]
+
+    d = np.linalg.norm(hid_pos[:, None, :] - hid_pos[None, :, :], axis=-1)
+    local = np.exp(-d / LENGTH_SCALE)
+    z = region_coords(hid_pos, comp, genome)
+    topo = topo_kernel(z, z)
+
+    strength = proj[comp[None, :], comp[:, None]]      # [dst, src] = proj[src region][dst region]
+    p = strength * np.where(same_region, local, topo)
     m = rng.random(p.shape) < p
-    if exclude_self:
-        np.fill_diagonal(m, False)
+    np.fill_diagonal(m, False)
     return m.astype(np.float32)
 
 
+def interface_mask(n_iface, hid_pos, comp, genome, affinity_key, rng):
+    """Input -> hidden (affinity_key="in_aff") or hidden -> output ("out_aff")
+    connections, shape (n_iface, n_hidden). Topographic, scaled by each region's
+    affinity; the MIN_DEGREE best-matching hidden neurons are always connected."""
+    aff = np.array(genome[affinity_key], dtype=float)
+    topo = topo_kernel(interface_coords(n_iface, hid_pos.shape[1]),
+                       region_coords(hid_pos, comp, genome))
+    p = aff[comp][None, :] * topo
+    m = rng.random(p.shape) < p
+
+    if MIN_DEGREE:
+        k = min(MIN_DEGREE, hid_pos.shape[0])
+        # Rank by the connection probability; if every affinity is zero, fall back
+        # to topographic match so the guarantee still picks sensible neurons.
+        rank = np.where(p.max(axis=1, keepdims=True) > 0, p, topo)
+        best = np.argsort(-rank, axis=1)[:, :k]
+        m[np.arange(n_iface)[:, None], best] = True
+    return m.astype(np.float32)
+
+
+def conduction_delays(src_pos, dst_pos):
+    """Delay in iterations for every possible connection, shape (n_dst, n_src).
+    All ones when DELAYS is off."""
+    d = np.linalg.norm(dst_pos[:, None, :] - src_pos[None, :, :], axis=-1)
+    if not DELAYS:
+        return np.ones(d.shape, dtype=int)
+    return np.clip(np.ceil(d / CONDUCTION_SPEED), 1, MAX_DELAY).astype(int)
+
+
+def split_by_delay(mask, delay, n_delays):
+    """Stacks a mask into one layer per delay value: out[k] keeps the connections
+    whose delay is k + 1. Shape (n_delays, *mask.shape)."""
+    return np.stack([mask * (delay == k + 1) for k in range(n_delays)]).astype(np.float32)
+
+
 def pool_weights(hid_pos, pool_sigma=None):
-    """Row-normalised Gaussian pooling weights over hidden neurons: P[i, j] is how
-    much neuron j contributes to the pool that divides neuron i. Includes self."""
+    """Row-normalised Gaussian pooling weights over hidden neurons by physical
+    distance: P[i, j] is how much neuron j contributes to the pool dividing neuron i."""
     pool_sigma = POOL_SIGMA if pool_sigma is None else pool_sigma
     d = np.linalg.norm(hid_pos[:, None, :] - hid_pos[None, :, :], axis=-1)
     w = np.exp(-(d ** 2) / (2 * pool_sigma ** 2))
@@ -108,63 +227,38 @@ def pool_weights(hid_pos, pool_sigma=None):
     return w.astype(np.float32)
 
 
-def zone_targets(iface_pos, hid_pos, comp=None, mode=None):
-    """Target point inside the hidden cloud for each interface neuron: its own
-    coordinates, with x moved to either the centre of all hidden neurons
-    ("centroid") or the centre of the cluster nearest to it ("nearest_cluster")."""
-    mode = ZONE_TARGET if mode is None else mode
-    targets = iface_pos.copy()
-    if mode == "centroid":
-        targets[:, 0] = hid_pos[:, 0].mean()
-    elif mode == "nearest_cluster":
-        if comp is None:
-            raise ValueError("ZONE_TARGET='nearest_cluster' needs cluster labels (comp)")
-        labels = np.unique(comp)                      # skips clusters with no neurons
-        centres = np.array([hid_pos[comp == c].mean(axis=0) for c in labels])
-        d = np.linalg.norm(iface_pos[:, None, :] - centres[None, :, :], axis=-1)
-        targets[:, 0] = centres[d.argmin(axis=1), 0]
-    else:
-        raise ValueError(f"Unknown ZONE_TARGET {mode!r}")
-    return targets
-
-
-def zone_mask(iface_pos, hid_pos, radius=None, min_degree=None, comp=None):
-    """Projection-zone wiring. Returns mask of shape (n_iface, n_hidden).
-    Each interface neuron connects to every hidden neuron within `radius` of its
-    target point (see zone_targets), plus its `min_degree` nearest ones."""
-    radius = RADIUS if radius is None else radius
-    min_degree = MIN_DEGREE if min_degree is None else min_degree
-
-    targets = zone_targets(iface_pos, hid_pos, comp)
-    d = np.linalg.norm(hid_pos[None, :, :] - targets[:, None, :], axis=-1)
-    m = d <= radius
-    if min_degree:
-        k = min(min_degree, hid_pos.shape[0])
-        nearest = np.argsort(d, axis=1)[:, :k]
-        for i in range(len(iface_pos)):
-            m[i, nearest[i]] = True
-    return m.astype(np.float32)
-
-
 # ──────────────────────────────────────────────
 # The network
 # ──────────────────────────────────────────────
 class SpatialNet(nn.Module):
-    def __init__(self, in_pos, hid_pos, out_pos, rng, n_steps, comp=None):
-        """comp: cluster label per hidden neuron (from make_positions); only
-        needed when ZONE_TARGET = "nearest_cluster"."""
+    def __init__(self, in_pos, out_pos, hid_pos, comp, genome, rng, n_steps):
         super().__init__()
+        genome = complete_genome(genome)
         self.n_steps = n_steps
-        I, H, O = len(in_pos), len(hid_pos), len(out_pos)
+        self.region = np.asarray(comp).copy()      # region label per hidden neuron
+        H, n_in, n_out = len(hid_pos), len(in_pos), len(out_pos)
 
         masks = {
-            "ih": np.ascontiguousarray(zone_mask(in_pos, hid_pos, comp=comp).T),   # (H, I)
-            "hh": sample_mask(hid_pos, hid_pos, rng, exclude_self=True),
-            "ho": zone_mask(out_pos, hid_pos, comp=comp),                          # (O, H)
-            "io": sample_mask(in_pos, out_pos, rng),
+            "ih": np.ascontiguousarray(
+                interface_mask(n_in, hid_pos, comp, genome, "in_aff", rng).T),   # (H, I)
+            "hh": hidden_mask(hid_pos, comp, genome, rng),                        # (H, H)
+            "ho": interface_mask(n_out, hid_pos, comp, genome, "out_aff", rng),  # (O, H)
         }
         for k, m in masks.items():
             self.register_buffer("M_" + k, torch.tensor(m))
+
+        # Conduction delays per connection (same orientation as the masks), and the
+        # masks split into one layer per delay value for the forward pass
+        self.delays = {
+            "ih": conduction_delays(in_pos, hid_pos),    # (H, I)
+            "hh": conduction_delays(hid_pos, hid_pos),   # (H, H)
+            "ho": conduction_delays(hid_pos, out_pos),   # (O, H)
+        }
+        self.n_delays = int(max(d[m > 0].max() if (m > 0).any() else 1
+                                for d, m in ((self.delays[k], masks[k]) for k in masks)))
+        for k, m in masks.items():
+            self.register_buffer("D_" + k, torch.tensor(split_by_delay(m, self.delays[k],
+                                                                       self.n_delays)))
 
         self.divisive = DIVISIVE_NORM
         self.norm_sigma = NORM_SIGMA
@@ -172,67 +266,139 @@ class SpatialNet(nn.Module):
 
         # Scale initial weights by each neuron's actual fan-in
         fan_h = np.clip(masks["ih"].sum(1) + masks["hh"].sum(1), 1, None)
-        fan_o = np.clip(masks["ho"].sum(1) + masks["io"].sum(1), 1, None)
+        fan_o = np.clip(masks["ho"].sum(1), 1, None)
 
         def init(shape, fan, gain=1.0):
             scale = torch.tensor(gain / np.sqrt(fan), dtype=torch.float32).unsqueeze(1)
             return nn.Parameter(torch.randn(shape) * scale)
 
-        self.W_ih = init((H, I), fan_h)
+        self.W_ih = init((H, n_in), fan_h)
         self.W_hh = init((H, H), fan_h, gain=0.9)
-        self.W_ho = init((O, H), fan_o, gain=0.1)   # small -> near-uniform initial policy
-        self.W_io = init((O, I), fan_o, gain=0.1)
+        self.W_ho = init((n_out, H), fan_o, gain=0.1)   # small -> near-uniform initial policy
         self.b_h = nn.Parameter(torch.zeros(H))
-        self.b_o = nn.Parameter(torch.zeros(O))
+        self.b_o = nn.Parameter(torch.zeros(n_out))
 
     def forward(self, x):
-        W_ih = self.W_ih * self.M_ih
-        W_hh = self.W_hh * self.M_hh
-        W_ho = self.W_ho * self.M_ho
-        W_io = self.W_io * self.M_io
+        """Recurrent update with conduction delays. A connection with delay k carries
+        the sender's activity from k iterations ago; inputs switch on at iteration 0
+        and reach a neuron at iteration k. With every delay equal to 1 this reduces
+        exactly to  h_t = f(W_ih x + b_h + W_hh h_{t-1}),  out = W_ho h_T + b_o."""
+        D, T = self.n_delays, self.n_steps
+        W_ih = self.W_ih * self.D_ih     # (D, H, I)
+        W_hh = self.W_hh * self.D_hh     # (D, H, H)
+        W_ho = self.W_ho * self.D_ho     # (D, O, H)
 
-        drive = x @ W_ih.T + self.b_h
-        h = torch.zeros(x.shape[0], W_hh.shape[0])
-        for _ in range(self.n_steps):
-            z = drive + h @ W_hh.T
+        # Input drive that has arrived by iteration t: sum over delays k <= t
+        in_k = [x @ W_ih[k].T for k in range(D)]
+        hist = [None]                    # hist[t] = h_t; h_0 = 0 contributes nothing
+        for t in range(1, T + 1):
+            z = self.b_h + sum(in_k[k] for k in range(min(D, t)))
+            for k in range(D):
+                src = t - (k + 1)        # iteration the delayed signal was sent
+                if src >= 1:
+                    z = z + hist[src] @ W_hh[k].T
             if self.divisive:
                 pooled = z.abs() @ self.P.T          # local activity around each neuron
                 z = z / (self.norm_sigma + pooled)
-            h = torch.tanh(z)
-        return h @ W_ho.T + x @ W_io.T + self.b_o   # action logits (+ value, in the PPO script)
+            hist.append(torch.tanh(z))
+
+        # Outputs read at iteration T + 1: a delay-k connection sees h_{T+1-k}
+        out = self.b_o
+        for k in range(D):
+            src = T - k
+            if src >= 1:
+                out = out + hist[src] @ W_ho[k].T
+        return out
+
+
+def build_network(genome, n_hidden, n_in, n_out, rng, n_steps):
+    """Genome -> network. Returns (net, in_pos, hid_pos, out_pos, comp).
+    Every script builds networks through this, so a given genome and seed always
+    produce the same network whether it is trained or only measured."""
+    in_pos, hid_pos, out_pos, comp = make_positions(genome, n_hidden, n_in, n_out, rng)
+    net = SpatialNet(in_pos, out_pos, hid_pos, comp, genome, rng, n_steps)
+    return net, in_pos, hid_pos, out_pos, comp
 
 
 # ──────────────────────────────────────────────
 # Diagnostics
 # ──────────────────────────────────────────────
-def report(net):
-    ih, hh, ho, io = (getattr(net, "M_" + k).numpy().astype(bool) for k in ("ih", "hh", "ho", "io"))
+def net_summary(net):
+    """Structural statistics of a built network (used by all experiment scripts)."""
+    ih = net.M_ih.numpy().astype(bool)   # (H, I)
+    hh = net.M_hh.numpy().astype(bool)   # (H_dst, H_src)
+    ho = net.M_ho.numpy().astype(bool)   # (O, H)
+    region = net.region
 
-    # Hidden neurons reachable from any input
-    reach = ih.any(axis=1)
+    reach = ih.any(axis=1)               # hidden neurons reachable from the inputs
     while True:
         new = hh[:, reach].any(axis=1) & ~reach
         if not new.any():
             break
         reach |= new
+    outputs_reached = ho[:, reach].any(axis=1)
 
-    outputs_reached = ho[:, reach].any(axis=1) | io.any(axis=1)
-    in_degree = ih.sum(axis=0)      # hidden neurons each input projects to
-    out_degree = ho.sum(axis=1)     # hidden neurons each output reads from
+    # Earliest iteration at which input information reaches each hidden neuron,
+    # following delays; outputs are read at iteration n_steps + 1.
+    INF = 10 ** 6
+    arrival = np.where(ih, net.delays["ih"], INF).min(axis=1)
+    for _ in range(len(arrival)):
+        cand = np.where(hh, arrival[None, :] + net.delays["hh"], INF).min(axis=1)
+        new = np.minimum(arrival, cand)
+        if (new == arrival).all():
+            break
+        arrival = new
+    output_latency = np.where(ho, arrival[None, :] + net.delays["ho"], INF).min(axis=1)
+    in_time = output_latency <= net.n_steps + 1
 
-    print("Connections: in->hid %d | hid->hid %d | hid->out %d | in->out %d"
-          % (ih.sum(), hh.sum(), ho.sum(), io.sum()))
-    print("Input fan-out: mean %.1f, min %d | output fan-in: mean %.1f, min %d"
-          % (in_degree.mean(), in_degree.min(), out_degree.mean(), out_degree.min()))
-    print("Hidden neurons reachable from inputs: %d / %d" % (reach.sum(), len(reach)))
-    print("Outputs reachable from inputs: %d / %d" % (outputs_reached.sum(), len(outputs_reached)))
-    if not outputs_reached.all():
-        print("WARNING: some outputs are unreachable. Try another SEED or a larger RADIUS.")
+    between = region[:, None] != region[None, :]
+    in_deg = ih.sum(axis=0)
+    out_deg = ho.sum(axis=1)
+    hh_delays = net.delays["hh"][hh]
+    return {
+        "effective_params": int(ih.sum() + hh.sum() + ho.sum()) + net.b_h.numel() + net.b_o.numel(),
+        "hidden_connections": int(hh.sum()),
+        "within_region_connections": int((hh & ~between).sum()),
+        "between_region_connections": int((hh & between).sum()),
+        "input_degrees": in_deg.astype(int).tolist(),
+        "output_degrees": out_deg.astype(int).tolist(),
+        "mean_input_fanout": float(in_deg.mean()),
+        "min_input_fanout": int(in_deg.min()),
+        "mean_output_fanin": float(out_deg.mean()),
+        "hidden_reachable": int(reach.sum()),
+        "outputs_reachable": int(outputs_reached.sum()),
+        "outputs_reachable_in_time": int(in_time.sum()),
+        "min_output_latency": int(output_latency.min()) if output_latency.min() < INF else None,
+        "mean_hidden_delay": float(hh_delays.mean()) if hh_delays.size else 0.0,
+        "n_steps": int(net.n_steps),
+        "n_outputs": int(len(outputs_reached)),
+        "neurons_per_region": np.bincount(region).astype(int).tolist(),
+    }
+
+
+def report(net):
+    s = net_summary(net)
+    print("Connections: in->hid %d | hid->hid %d (within regions %d, between %d) | hid->out %d"
+          % (net.M_ih.sum().item(), s["hidden_connections"], s["within_region_connections"],
+             s["between_region_connections"], net.M_ho.sum().item()))
+    print("Neurons per region: %s" % s["neurons_per_region"])
+    print("Input fan-out: mean %.1f, min %d | output fan-in: mean %.1f"
+          % (s["mean_input_fanout"], s["min_input_fanout"], s["mean_output_fanin"]))
+    print("Hidden neurons reachable from inputs: %d / %d" % (s["hidden_reachable"], len(net.region)))
+    print("Outputs reachable from inputs: %d / %d (within %d iterations: %d)"
+          % (s["outputs_reachable"], s["n_outputs"], s["n_steps"], s["outputs_reachable_in_time"]))
+    if DELAYS:
+        print("Delays on: mean hidden delay %.2f, earliest output latency %s iterations"
+              % (s["mean_hidden_delay"], s["min_output_latency"]))
+    if s["outputs_reachable_in_time"] < s["n_outputs"]:
+        print("WARNING: some outputs cannot receive input information within N_STEPS.")
     print()
 
 
 def plot_network(net, in_pos, hid_pos, out_pos, comp, path="network.png"):
-    """Plots the first two coordinates (a projection, if the genome is 3D+)."""
+    """Plots the first two coordinates (a projection, if the genome is 3D+).
+    Interface lines are drawn from the fixed input/output positions for readability;
+    their wiring itself is topographic, not positional."""
     import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots(figsize=(7, 6))
@@ -245,14 +411,13 @@ def plot_network(net, in_pos, hid_pos, out_pos, comp, path="network.png"):
     draw(net.M_ih.numpy(), in_pos, hid_pos, "tab:blue")
     draw(net.M_hh.numpy(), hid_pos, hid_pos, "gray")
     draw(net.M_ho.numpy(), hid_pos, out_pos, "tab:red")
-    draw(net.M_io.numpy(), in_pos, out_pos, "tab:purple")
 
     ax.scatter(hid_pos[:, 0], hid_pos[:, 1], c=comp, cmap="tab10", s=30, label="hidden", zorder=3)
     ax.scatter(in_pos[:, 0], in_pos[:, 1], marker="s", c="tab:blue", s=70, label="input", zorder=3)
     ax.scatter(out_pos[:, 0], out_pos[:, 1], marker="D", c="tab:red", s=70, label="output", zorder=3)
     ax.set_aspect("equal")
     ax.legend(loc="upper left")
-    ax.set_title("Sampled network")
+    ax.set_title("Sampled network (colour = region)")
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
     print(f"Network plot saved to {path}\n")
@@ -271,8 +436,7 @@ def train():
     n_in = env.observation_space.shape[0]
     n_out = env.action_space.n
 
-    in_pos, hid_pos, out_pos, comp = make_positions(GENOME, N_HIDDEN, n_in, n_out, rng)
-    net = SpatialNet(in_pos, hid_pos, out_pos, rng, N_STEPS, comp=comp)
+    net, in_pos, hid_pos, out_pos, comp = build_network(GENOME, N_HIDDEN, n_in, n_out, rng, N_STEPS)
 
     report(net)
     try:
@@ -297,7 +461,6 @@ def train():
             rewards.append(r)
             done = terminated or truncated
 
-        # Discounted returns, normalised as a simple baseline
         G, returns = 0.0, []
         for r in reversed(rewards):
             G = r + GAMMA * G

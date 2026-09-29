@@ -33,7 +33,7 @@ from torch.distributions import Categorical
 
 from spatial_net_cartpole import (
     GENOME, N_HIDDEN, N_STEPS,
-    make_positions, SpatialNet, report, plot_network,
+    build_network, report, plot_network,
 )
 
 # ──────────────────────────────────────────────
@@ -134,8 +134,8 @@ def train():
     n_out = n_actions + (1 if shared else 0)   # shared: last output neuron is V(s)
 
     if POLICY_MODE == "spatial":
-        in_pos, hid_pos, out_pos, comp = make_positions(GENOME, N_HIDDEN, n_in, n_out, rng)
-        net = SpatialNet(in_pos, hid_pos, out_pos, rng, N_STEPS, comp=comp)
+        net, in_pos, hid_pos, out_pos, comp = build_network(
+            GENOME, N_HIDDEN, n_in, n_out, rng, N_STEPS)
     else:
         net = make_mlp(n_in, n_actions, POLICY_WIDTH, out_gain=0.01)
     critic = None if shared else make_critic(n_in)

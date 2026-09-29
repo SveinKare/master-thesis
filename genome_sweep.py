@@ -16,8 +16,9 @@ policy, MLP critic) on SEEDS_PER_GENOME seeds, and reports:
   - the best and worst genomes, and scatter plots of performance vs. features.
 
 What is varied (per genome):
-  number of components, each component's mean and per-axis std, mixture
-  weights, projection-zone radius, hidden-hidden length scale.
+  number of regions, each region's mean and per-axis std, mixture weights,
+  the projection matrix between regions, input/output affinities per region,
+  topographic precision, within-region length scale.
 What is held fixed:
   N_HIDDEN (so size doesn't confound the result), dimensionality, recurrent
   steps, divisive normalisation, PPO settings, critic.
@@ -56,7 +57,7 @@ PRESET = "lunarlander"
 PRESETS = {
     "cartpole": dict(
         env_id="CartPole-v1", total_steps=50_000, n_genomes=30, seeds_per_genome=3,
-        n_hidden=48, zone_target="centroid",
+        n_hidden=48,
     ),
     "lunarlander": dict(
         env_id="LunarLander-v3",          # "LunarLander-v2" on gymnasium < 1.0
@@ -64,9 +65,6 @@ PRESETS = {
         # Set this to the N_HIDDEN compare_ppo.py printed for LunarLander, so the
         # sweep uses the network size that was validated against the baseline.
         n_hidden=96,
-        # Sampled genomes have 1-3 clusters; centroid targeting puts zones in the
-        # gap between separated clusters (see cluster_zone_test.py).
-        zone_target="nearest_cluster",
     ),
 }
 _P = PRESETS[PRESET]
@@ -76,7 +74,6 @@ ENV_ID           = _P["env_id"]
 TOTAL_STEPS      = _P["total_steps"]    # short runs: we compare genomes, not solve the task
 N_GENOMES        = _P["n_genomes"]
 SEEDS_PER_GENOME = _P["seeds_per_genome"]   # needed to separate genome effects from seed noise
-ZONE_TARGET      = _P["zone_target"]
 GENOME_SEED      = 12345     # seeds the genome sampler (reproducible sweep)
 N_WORKERS        = None      # None = one per available core (capped at number of runs)
 
@@ -86,10 +83,12 @@ N_WORKERS        = None      # None = one per available core (capped at number o
 DIMS           = 2
 N_HIDDEN       = _P["n_hidden"]
 MAX_COMPONENTS = 3
-MEAN_RANGE     = 0.5            # component means ~ Uniform(-0.5, 0.5) per axis
+MEAN_RANGE     = 0.5            # region means ~ Uniform(-0.5, 0.5) per axis
 STD_RANGE      = (0.1, 0.6)     # per-axis stds, log-uniform
-RADIUS_RANGE   = (0.15, 0.6)    # projection-zone radius, uniform
-LENGTH_RANGE   = (0.15, 0.7)    # hidden-hidden length scale, log-uniform
+PROJ_RANGE     = (0.0, 1.0)     # projection strengths proj[k][l], uniform
+AFF_RANGE      = (0.0, 1.0)     # input/output affinities per region, uniform
+TOPO_RANGE     = (0.3, 1.5)     # topographic precision, log-uniform
+LENGTH_RANGE   = (0.15, 0.7)    # within-region length scale, log-uniform
 
 
 def log_uniform(rng, low, high, size=None):
@@ -97,24 +96,27 @@ def log_uniform(rng, low, high, size=None):
 
 
 def sample_genome(rng):
-    """One random genome: GMM placement + the two connectivity settings."""
+    """One random genome: region placement, projections and affinities, plus the
+    two wiring settings (topographic precision, within-region length scale)."""
     k = int(rng.integers(1, MAX_COMPONENTS + 1))
     return {
         "genome": {
             "means":   rng.uniform(-MEAN_RANGE, MEAN_RANGE, size=(k, DIMS)).tolist(),
             "stds":    log_uniform(rng, *STD_RANGE, size=(k, DIMS)).tolist(),
             "weights": rng.dirichlet(np.ones(k)).tolist(),
+            "proj":    rng.uniform(*PROJ_RANGE, size=(k, k)).tolist(),
+            "in_aff":  rng.uniform(*AFF_RANGE, size=k).tolist(),
+            "out_aff": rng.uniform(*AFF_RANGE, size=k).tolist(),
         },
-        "radius": float(rng.uniform(*RADIUS_RANGE)),
+        "topo_sigma": float(log_uniform(rng, *TOPO_RANGE)),
         "length_scale": float(log_uniform(rng, *LENGTH_RANGE)),
     }
 
 
 def apply_spec(spec):
     """Sets module-level network settings for this genome. Call before building a net."""
-    base.RADIUS = spec["radius"]
+    base.TOPO_SIGMA = spec["topo_sigma"]
     base.LENGTH_SCALE = spec["length_scale"]
-    base.ZONE_TARGET = ZONE_TARGET
     custom.GENOME = spec["genome"]
     custom.N_HIDDEN = N_HIDDEN
     custom.POLICY_MODE = "spatial"
@@ -156,16 +158,11 @@ def net_stats(spec, seed, n_in, n_actions):
     """Builds the exact network a run with this genome/seed trains, and measures it."""
     apply_spec(spec)
     rng = np.random.default_rng(seed)   # same seeding as custom.train()
-    in_pos, hid_pos, out_pos, comp = base.make_positions(spec["genome"], N_HIDDEN, n_in, n_actions, rng)
-    net = base.SpatialNet(in_pos, hid_pos, out_pos, rng, custom.N_STEPS, comp=comp)
-    n_conn = sum(int(getattr(net, "M_" + k).sum().item()) for k in ("ih", "hh", "ho", "io"))
-    in_deg = net.M_ih.numpy().sum(axis=0)
-    return {
-        "effective_params": n_conn + net.b_h.numel() + net.b_o.numel(),
-        "hidden_connections": int(net.M_hh.sum().item()),
-        "mean_input_fanout": float(in_deg.mean()),
-        "min_input_fanout": int(in_deg.min()),
-    }
+    net = base.build_network(spec["genome"], N_HIDDEN, n_in, n_actions, rng, custom.N_STEPS)[0]
+    s = base.net_summary(net)
+    return {k: s[k] for k in ("effective_params", "hidden_connections",
+                              "between_region_connections", "mean_input_fanout",
+                              "min_input_fanout", "outputs_reachable", "n_outputs")}
 
 
 def genome_features(spec, stats):
@@ -173,15 +170,23 @@ def genome_features(spec, stats):
     means = np.array(spec["genome"]["means"])
     stds = np.array(spec["genome"]["stds"])
     w = np.array(spec["genome"]["weights"])
+    proj = np.array(spec["genome"]["proj"])
     k = len(w)
     spread = max((np.linalg.norm(means[i] - means[j]) for i in range(k) for j in range(i + 1, k)),
                  default=0.0)
+    off_diag = proj[~np.eye(k, dtype=bool)]
     return {
         "n_components": k,
         "weighted_std": float((w[:, None] * stds).sum() / (w.sum() * DIMS)),
+        # Between-region wiring no longer depends on distance, so this should now
+        # show little relation to performance: a useful sanity check.
         "means_spread": float(spread),
-        "radius": spec["radius"],
+        "mean_within_proj": float(np.diag(proj).mean()),
+        # Undefined for single-region genomes (NaN; excluded from its correlation)
+        "mean_between_proj": float(off_diag.mean()) if k > 1 else float("nan"),
+        "topo_sigma": spec["topo_sigma"],
         "length_scale": spec["length_scale"],
+        "between_region_connections": float(np.mean([s["between_region_connections"] for s in stats])),
         "effective_params": float(np.mean([s["effective_params"] for s in stats])),
         "hidden_connections": float(np.mean([s["hidden_connections"] for s in stats])),
         "mean_input_fanout": float(np.mean([s["mean_input_fanout"] for s in stats])),
@@ -193,9 +198,12 @@ def genome_features(spec, stats):
 # Analysis
 # ──────────────────────────────────────────────
 def spearman(x, y):
-    """Rank correlation; None if either variable is constant."""
+    """Rank correlation over pairs where x is defined; None if too few pairs
+    or either variable is constant."""
     x, y = np.asarray(x, float), np.asarray(y, float)
-    if np.ptp(x) == 0 or np.ptp(y) == 0:
+    keep = ~np.isnan(x)
+    x, y = x[keep], y[keep]
+    if len(x) < 4 or np.ptp(x) == 0 or np.ptp(y) == 0:
         return None
     rx = np.argsort(np.argsort(x)).astype(float)
     ry = np.argsort(np.argsort(y)).astype(float)
@@ -286,7 +294,6 @@ if __name__ == "__main__":
         f"{ENV_ID}, {TOTAL_STEPS:,} steps per run, {N_GENOMES} genomes x {SEEDS_PER_GENOME} seeds, "
         f"wall time {wall/60:.1f} min",
         f"Fixed: n_hidden={N_HIDDEN}, dims={DIMS}, n_steps={custom.N_STEPS}, "
-        f"zone_target={ZONE_TARGET}, "
         f"divisive_norm={base.DIVISIVE_NORM}, min_degree={base.MIN_DEGREE}, "
         f"critic={custom.CRITIC_MODE}, obs_norm={custom.OBS_NORM}",
         "",
@@ -311,13 +318,13 @@ if __name__ == "__main__":
     for g in order[:5]:
         f = features[g]
         lines.append(f"  #{g:2d}: {perf[g]:6.1f} +/- {perf_std[g]:5.1f} | k={f['n_components']}, "
-                     f"std={f['weighted_std']:.2f}, radius={f['radius']:.2f}, "
+                     f"std={f['weighted_std']:.2f}, topo={f['topo_sigma']:.2f}, "
                      f"length={f['length_scale']:.2f}, params={f['effective_params']:.0f}")
     lines += ["", "WORST 5 GENOMES"]
     for g in order[-5:]:
         f = features[g]
         lines.append(f"  #{g:2d}: {perf[g]:6.1f} +/- {perf_std[g]:5.1f} | k={f['n_components']}, "
-                     f"std={f['weighted_std']:.2f}, radius={f['radius']:.2f}, "
+                     f"std={f['weighted_std']:.2f}, topo={f['topo_sigma']:.2f}, "
                      f"length={f['length_scale']:.2f}, params={f['effective_params']:.0f}")
 
     text = "\n".join(lines)
@@ -335,11 +342,11 @@ if __name__ == "__main__":
                 "seeds_per_genome": SEEDS_PER_GENOME, "genome_seed": GENOME_SEED,
                 "prior": {"dims": DIMS, "n_hidden": N_HIDDEN, "max_components": MAX_COMPONENTS,
                           "mean_range": MEAN_RANGE, "std_range": STD_RANGE,
-                          "radius_range": RADIUS_RANGE, "length_range": LENGTH_RANGE},
+                          "proj_range": PROJ_RANGE, "aff_range": AFF_RANGE,
+                          "topo_range": TOPO_RANGE, "length_range": LENGTH_RANGE},
                 "preset": PRESET,
                 "fixed": {"n_steps": custom.N_STEPS, "divisive_norm": base.DIVISIVE_NORM,
-                          "zone_target": ZONE_TARGET, "n_hidden": N_HIDDEN,
-                          "min_degree": base.MIN_DEGREE, "p_max": base.P_MAX,
+                          "n_hidden": N_HIDDEN, "min_degree": base.MIN_DEGREE,
                           "critic": custom.CRITIC_MODE, "obs_norm": custom.OBS_NORM,
                           "ppo": {"lr": custom.LR, "rollout": custom.ROLLOUT,
                                   "epochs": custom.EPOCHS, "minibatch": custom.MINIBATCH,
