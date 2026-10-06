@@ -1,7 +1,14 @@
 """
 Short experiments with the spatial net (custom PPO only)
 ========================================================
-Current experiment: conduction delays on vs. off, default single-region genome.
+Current experiment: memory. Velocities are hidden from the policy, so it must
+infer them from earlier observations. Compared:
+  mlp (no memory)    feedforward control, cannot remember
+  spatial stateless  spatial net restarting from zero every step (as before)
+  spatial recurrent  spatial net keeping its hidden state across steps
+  gru                standard recurrent control, same training code
+  spatial, full obs  reference: velocities visible, no memory needed
+The critic sees the full observation in every config (privileged critic).
 
 Usage:
     python experiments.py cartpole
@@ -21,13 +28,15 @@ keeps the default from spatial_net_cartpole.py / spatial_net_cartpole_ppo.py:
 
 Keys: dims, std, genome, n_hidden, n_steps, topo_sigma, min_degree,
 length_scale, divisive_norm, pool_sigma, norm_sigma, delays,
-conduction_speed, max_delay, critic ("mlp" or "shared"), policy ("spatial" or
-"mlp"), obs_norm. A config with a "genome" key uses that genome as-is;
+conduction_speed, max_delay, critic ("mlp" or "shared"), policy ("spatial",
+"mlp" or "gru"), recurrent, gru_width, seq_len, mask_velocities,
+privileged_critic, obs_norm. A config with a "genome" key uses that genome as-is;
 otherwise a one-region genome is built from dims and std.
 
 Every run uses the full step budget and records its learning curve. Results are
 mean return over the first 20%, 50% and 100% of the budget, with 95% bootstrap
-confidence intervals, and contrasts of every config against the first.
+confidence intervals, contrasts of every config against the first, and any
+extra pairs listed in EXTRA_CONTRASTS.
 
 This file also provides small helpers used by the other experiment scripts
 (available_cores, git_commit, init_worker, to_jsonable, bootstrap_ci,
@@ -61,7 +70,7 @@ import torch
 import spatial_net_cartpole as base          # SpatialNet + network settings
 import spatial_net_cartpole_ppo as custom
 
-EXPERIMENT_NAME = "delays"
+EXPERIMENT_NAME = "memory"
 RESULTS_DIR     = "results"
 N_BOOTSTRAP     = 10_000
 
@@ -81,11 +90,18 @@ PRESETS = {
 # windows scale with --steps.
 WINDOW_FRACTIONS = (0.2, 0.5, 1.0)
 
-# Both arms use 8 recurrent iterations: delayed signals need time to arrive, and
-# giving only the delay arm more iterations would confound the comparison.
 CONFIGS = [
-    {"name": "no-delay", "dims": 2, "n_steps": 8, "delays": False},
-    {"name": "delay",    "dims": 2, "n_steps": 8, "delays": True},
+    {"name": "mlp (no memory)",   "policy": "mlp",     "mask_velocities": True},
+    {"name": "spatial stateless", "policy": "spatial", "mask_velocities": True, "recurrent": False},
+    {"name": "spatial recurrent", "policy": "spatial", "mask_velocities": True, "recurrent": True},
+    {"name": "gru",               "policy": "gru",     "mask_velocities": True},
+    {"name": "spatial, full obs", "policy": "spatial", "mask_velocities": False},
+]
+
+# Pairs compared in addition to "every config vs the first": (A, B) -> A minus B
+EXTRA_CONTRASTS = [
+    ("spatial recurrent", "spatial stateless"),   # does memory help the spatial net?
+    ("spatial recurrent", "gru"),                 # does it match the standard memory model?
 ]
 
 
@@ -113,7 +129,9 @@ _OVERRIDES = [
     ("max_delay", base, "MAX_DELAY"),
     ("n_hidden", custom, "N_HIDDEN"), ("n_steps", custom, "N_STEPS"),
     ("critic", custom, "CRITIC_MODE"), ("policy", custom, "POLICY_MODE"),
-    ("obs_norm", custom, "OBS_NORM"),
+    ("recurrent", custom, "RECURRENT"), ("gru_width", custom, "GRU_WIDTH"),
+    ("seq_len", custom, "SEQ_LEN"), ("mask_velocities", custom, "MASK_VELOCITIES"),
+    ("privileged_critic", custom, "PRIVILEGED_CRITIC"), ("obs_norm", custom, "OBS_NORM"),
 ]
 _DEFAULTS = {key: getattr(mod, attr) for key, mod, attr in _OVERRIDES}
 
@@ -145,14 +163,15 @@ def effective_settings(cfg, run):
 
 
 def net_stats(cfg, run, seed, n_in, n_actions):
-    """Builds the exact network a run with this config/seed trains, and measures it."""
+    """Builds the exact policy a run with this config/seed trains, and measures it.
+    n_in is the full observation size; the policy may see fewer (masking)."""
     apply_config(cfg, run)
-    if custom.POLICY_MODE == "mlp":
-        mlp = custom.make_mlp(n_in, n_actions, custom.POLICY_WIDTH, out_gain=0.01)
-        return {"effective_params": sum(p.numel() for p in mlp.parameters())}
+    n_pol = len(custom.policy_obs_indices(run["env_id"], n_in))
+    if custom.POLICY_MODE in ("mlp", "gru"):
+        return {"effective_params": custom.policy_param_count(n_pol, n_actions)}
     n_out = n_actions + (1 if custom.CRITIC_MODE == "shared" else 0)
     rng = np.random.default_rng(seed)   # same seeding as custom.train()
-    net = base.build_network(custom.GENOME, custom.N_HIDDEN, n_in, n_out, rng, custom.N_STEPS)[0]
+    net = base.build_network(custom.GENOME, custom.N_HIDDEN, n_pol, n_out, rng, custom.N_STEPS)[0]
     return base.net_summary(net)
 
 
@@ -240,6 +259,8 @@ def run_config(cfg, run, seed):
 
     if result.get("env") != run["env_id"]:
         raise RuntimeError(f"Trained on {result.get('env')!r}, expected {run['env_id']!r}")
+    if result.get("policy") != custom.POLICY_MODE or result.get("masked") != custom.MASK_VELOCITIES:
+        raise RuntimeError("Run did not use the configured policy/masking")
     rets = [r for _, r in result["curve"]]
     return {"seed": seed, "window_means": window_means(result["curve"], run["windows"]),
             "final_mean100": float(np.mean(rets[-100:])) if rets else 0.0,
@@ -261,6 +282,10 @@ def parse_args():
 
 if __name__ == "__main__":
     args = parse_args()
+    _names = [c["name"] for c in CONFIGS]
+    for a, b_ in EXTRA_CONTRASTS:
+        if a not in _names or b_ not in _names:
+            raise SystemExit(f"EXTRA_CONTRASTS names an unknown config: {(a, b_)}")
     preset = PRESETS[args.env]
     total_steps = args.steps or preset["total_steps"]
     run = {
@@ -272,7 +297,7 @@ if __name__ == "__main__":
     WINDOWS = run["windows"]
     ENV_ID, TOTAL_STEPS = run["env_id"], run["total_steps"]
     SEEDS = list(range(args.seed_offset, args.seed_offset + args.seeds))
-    name = f"{EXPERIMENT_NAME}_{args.env}"
+    run_name = f"{EXPERIMENT_NAME}_{args.env}"
 
     env = gym.make(ENV_ID)
     n_in, n_actions = env.observation_space.shape[0], env.action_space.n
@@ -291,7 +316,7 @@ if __name__ == "__main__":
             i, s = futures[future]
             r = future.result()
             runs[i][s] = r
-            print(f"[{k:3d}/{len(tasks)}] {CONFIGS[i]['name']:12s} seed {s}: "
+            print(f"[{k:3d}/{len(tasks)}] {CONFIGS[i]['name']:18s} seed {s}: "
                   + ", ".join(f"{w / 1000:g}k {r['window_means'][w]:6.1f}" for w in WINDOWS)
                   + f" | {r['time']:.0f} s", flush=True)
     wall = time.perf_counter() - t_start
@@ -303,7 +328,7 @@ if __name__ == "__main__":
     perf = lambda i, w: [runs[i][s]["window_means"][w] for s in SEEDS]
 
     lines = [
-        f"Experiment: {name}   ({datetime.now().isoformat(timespec='seconds')})",
+        f"Experiment: {run_name}   ({datetime.now().isoformat(timespec='seconds')})",
         f"Git commit: {git_commit()}",
         f"{ENV_ID}, {TOTAL_STEPS:,} steps per run, seeds {SEEDS}, wall time {wall/60:.1f} min",
         "",
@@ -337,7 +362,7 @@ if __name__ == "__main__":
         for i, name in enumerate(names):
             m, ci = float(np.mean(perf(i, w))), bootstrap_ci(perf(i, w), boot_rng)
             summary[i].setdefault("windows", {})[w] = {"mean": m, "ci": ci}
-            lines.append(f"  {name:14s} {m:6.1f}  [{ci[0]:6.1f}, {ci[1]:6.1f}]")
+            lines.append(f"  {name:18s} {m:6.1f}  [{ci[0]:6.1f}, {ci[1]:6.1f}]")
         if len(CONFIGS) > 1:
             lines.append(f"  Contrasts against {names[0]!r}:")
             for i in range(1, len(CONFIGS)):
@@ -346,7 +371,15 @@ if __name__ == "__main__":
                 verdict = "detected" if (ci[0] > 0 or ci[1] < 0) else "not distinguishable from 0"
                 summary[i].setdefault("contrast_vs_first", {})[w] = {"diff": d, "ci": ci,
                                                                      "verdict": verdict}
-                lines.append(f"    {names[i]:12s} {d:+6.1f}  [{ci[0]:+6.1f}, {ci[1]:+6.1f}]  {verdict}")
+                lines.append(f"    {names[i]:18s} {d:+6.1f}  [{ci[0]:+6.1f}, {ci[1]:+6.1f}]  {verdict}")
+            for a, b_ in EXTRA_CONTRASTS:
+                ia, ib = names.index(a), names.index(b_)
+                d = float(np.mean(perf(ia, w)) - np.mean(perf(ib, w)))
+                ci = bootstrap_diff_ci(perf(ia, w), perf(ib, w), boot_rng)
+                verdict = "detected" if (ci[0] > 0 or ci[1] < 0) else "not distinguishable from 0"
+                summary[ia].setdefault("extra_contrasts", {}).setdefault(w, {})[b_] = {
+                    "diff": d, "ci": ci, "verdict": verdict}
+                lines.append(f"    {a} vs {b_}: {d:+6.1f}  [{ci[0]:+6.1f}, {ci[1]:+6.1f}]  {verdict}")
 
     lines += ["", "  median wall time per run: " + ", ".join(
         f"{n} {np.median([runs[i][s]['time'] for s in SEEDS]):.0f} s" for i, n in enumerate(names))]
@@ -356,13 +389,13 @@ if __name__ == "__main__":
 
     os.makedirs(RESULTS_DIR, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_base = os.path.join(RESULTS_DIR, f"{name}_{stamp}")
+    out_base = os.path.join(RESULTS_DIR, f"{run_name}_{stamp}")
     with open(out_base + ".txt", "w", encoding="utf-8") as f:
         f.write(text + "\n")
     with open(out_base + ".json", "w", encoding="utf-8") as f:
         json.dump({
             "setup": {
-                "experiment": name, "env_preset": args.env, "env_id": ENV_ID,
+                "experiment": run_name, "env_preset": args.env, "env_id": ENV_ID,
                 "total_steps": TOTAL_STEPS, "windows": WINDOWS, "seeds": SEEDS,
                 "git_commit": git_commit(),
                 "configs": [dict(c, settings=effective_settings(c, run), genome=config_genome(c))

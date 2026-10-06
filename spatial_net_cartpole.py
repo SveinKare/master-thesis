@@ -278,24 +278,32 @@ class SpatialNet(nn.Module):
         self.b_h = nn.Parameter(torch.zeros(H))
         self.b_o = nn.Parameter(torch.zeros(n_out))
 
-    def forward(self, x):
+    def forward(self, x, h0=None, return_state=False):
         """Recurrent update with conduction delays. A connection with delay k carries
         the sender's activity from k iterations ago; inputs switch on at iteration 0
         and reach a neuron at iteration k. With every delay equal to 1 this reduces
-        exactly to  h_t = f(W_ih x + b_h + W_hh h_{t-1}),  out = W_ho h_T + b_o."""
+        exactly to  h_t = f(W_ih x + b_h + W_hh h_{t-1}),  out = W_ho h_T + b_o.
+
+        h0: hidden state to start from, shape (batch, H). None starts from zero,
+        i.e. no memory of previous environment steps. Passing the previous step's
+        final state gives the network memory across time (recurrent policies).
+        return_state: if True, returns (out, final hidden state)."""
         D, T = self.n_delays, self.n_steps
+        if h0 is not None and D > 1:
+            raise ValueError("Persistent hidden state is not supported with conduction "
+                             "delays (they would need a multi-step history across steps)")
         W_ih = self.W_ih * self.D_ih     # (D, H, I)
         W_hh = self.W_hh * self.D_hh     # (D, H, H)
         W_ho = self.W_ho * self.D_ho     # (D, O, H)
 
         # Input drive that has arrived by iteration t: sum over delays k <= t
         in_k = [x @ W_ih[k].T for k in range(D)]
-        hist = [None]                    # hist[t] = h_t; h_0 = 0 contributes nothing
+        hist = [h0]                      # hist[t] = h_t; h_0 = None contributes nothing
         for t in range(1, T + 1):
             z = self.b_h + sum(in_k[k] for k in range(min(D, t)))
             for k in range(D):
                 src = t - (k + 1)        # iteration the delayed signal was sent
-                if src >= 1:
+                if src >= 0 and hist[src] is not None:
                     z = z + hist[src] @ W_hh[k].T
             if self.divisive:
                 pooled = z.abs() @ self.P.T          # local activity around each neuron
@@ -308,7 +316,7 @@ class SpatialNet(nn.Module):
             src = T - k
             if src >= 1:
                 out = out + hist[src] @ W_ho[k].T
-        return out
+        return (out, hist[-1]) if return_state else out
 
 
 def build_network(genome, n_hidden, n_in, n_out, rng, n_steps):
