@@ -3,6 +3,17 @@ Short experiments with the spatial net (custom PPO only)
 ========================================================
 Current experiment: conduction delays on vs. off, default single-region genome.
 
+Usage:
+    python experiments.py cartpole
+    python experiments.py lunarlander
+    python experiments.py lunarlander --seeds 3 --steps 150000 --workers 6
+
+Options:
+    --steps N         step budget per run (default: the environment preset's)
+    --seeds N         number of seeds (default 10)
+    --seed-offset N   first seed, for a fresh non-overlapping set (default 0)
+    --workers N       parallel worker processes (default: one per core)
+
 A config overrides the network settings it wants to vary; anything left out
 keeps the default from spatial_net_cartpole.py / spatial_net_cartpole_ppo.py:
 
@@ -15,8 +26,8 @@ conduction_speed, max_delay, critic ("mlp" or "shared"), policy ("spatial" or
 otherwise a one-region genome is built from dims and std.
 
 Every run uses the full step budget and records its learning curve. Results are
-mean return over the first N steps for each window in WINDOWS, with 95%
-bootstrap confidence intervals, and contrasts of every config against the first.
+mean return over the first 20%, 50% and 100% of the budget, with 95% bootstrap
+confidence intervals, and contrasts of every config against the first.
 
 This file also provides small helpers used by the other experiment scripts
 (available_cores, git_commit, init_worker, to_jsonable, bootstrap_ci,
@@ -33,6 +44,7 @@ import os
 # CPU-only runs: hide the GPU before torch is imported (see compare_ppo.py)
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
+import argparse
 import contextlib
 import io
 import json
@@ -49,17 +61,25 @@ import torch
 import spatial_net_cartpole as base          # SpatialNet + network settings
 import spatial_net_cartpole_ppo as custom
 
-EXPERIMENT_NAME = "delays_cartpole"
+EXPERIMENT_NAME = "delays"
 RESULTS_DIR     = "results"
+N_BOOTSTRAP     = 10_000
 
-ENV_ID      = "CartPole-v1"
-TOTAL_STEPS = 50_000
-WINDOWS     = [10_000, 25_000, 50_000]   # mean return over the first N steps
-N_SEEDS     = 10
-SEED_OFFSET = 0      # bump this to run a fresh, non-overlapping set of seeds
-SEEDS       = list(range(SEED_OFFSET, SEED_OFFSET + N_SEEDS))
-N_WORKERS   = None   # None = one per available core (capped at number of runs)
-N_BOOTSTRAP = 10_000
+# Per-environment defaults, chosen with the command-line argument.
+# n_hidden applies to every config that doesn't set its own.
+PRESETS = {
+    "cartpole": dict(env_id="CartPole-v1", total_steps=50_000, n_hidden=48),
+    "lunarlander": dict(
+        env_id="LunarLander-v3",           # "LunarLander-v2" on gymnasium < 1.0
+        total_steps=300_000,
+        # Set to the N_HIDDEN compare_ppo.py printed for LunarLander, so these
+        # networks match the size validated against the baseline.
+        n_hidden=96,
+    ),
+}
+# Mean return is reported over the first 20%, 50% and 100% of the budget, so the
+# windows scale with --steps.
+WINDOW_FRACTIONS = (0.2, 0.5, 1.0)
 
 # Both arms use 8 recurrent iterations: delayed signals need time to arrive, and
 # giving only the delay arm more iterations would confound the comparison.
@@ -98,25 +118,35 @@ _OVERRIDES = [
 _DEFAULTS = {key: getattr(mod, attr) for key, mod, attr in _OVERRIDES}
 
 
-def apply_config(cfg):
+def config_value(cfg, key, run):
+    """A setting's value for this config: the config's own, else the environment
+    preset's (n_hidden only), else the module default."""
+    if key in cfg:
+        return cfg[key]
+    if key == "n_hidden":
+        return run["n_hidden"]
+    return _DEFAULTS[key]
+
+
+def apply_config(cfg, run):
     """Sets every setting this config varies, and resets the rest to their
     defaults, so configs never leak into each other within a worker process."""
     for key, mod, attr in _OVERRIDES:
-        setattr(mod, attr, cfg.get(key, _DEFAULTS[key]))
+        setattr(mod, attr, config_value(cfg, key, run))
     custom.GENOME = config_genome(cfg)
 
 
-def effective_settings(cfg):
+def effective_settings(cfg, run):
     """What every setting actually is once cfg is applied (for the record)."""
     genome = config_genome(cfg)
-    out = {key: cfg.get(key, _DEFAULTS[key]) for key, _, _ in _OVERRIDES}
+    out = {key: config_value(cfg, key, run) for key, _, _ in _OVERRIDES}
     out.update(dims=len(genome["means"][0]), n_regions=len(genome["means"]))
     return out
 
 
-def net_stats(cfg, seed, n_in, n_actions):
+def net_stats(cfg, run, seed, n_in, n_actions):
     """Builds the exact network a run with this config/seed trains, and measures it."""
-    apply_config(cfg)
+    apply_config(cfg, run)
     if custom.POLICY_MODE == "mlp":
         mlp = custom.make_mlp(n_in, n_actions, custom.POLICY_WIDTH, out_gain=0.01)
         return {"effective_params": sum(p.numel() for p in mlp.parameters())}
@@ -193,11 +223,13 @@ def bootstrap_diff_ci(a, b, rng, n=N_BOOTSTRAP):
 # ──────────────────────────────────────────────
 # Worker
 # ──────────────────────────────────────────────
-def run_config(cfg, seed):
-    apply_config(cfg)
+def run_config(cfg, run, seed):
+    """One (config, seed) run in a worker process. `run` carries the environment
+    and budget explicitly: worker processes don't see the parsed command line."""
+    apply_config(cfg, run)
     custom.SEED = seed
-    custom.ENV_ID = ENV_ID
-    custom.TOTAL_STEPS = TOTAL_STEPS
+    custom.ENV_ID = run["env_id"]
+    custom.TOTAL_STEPS = run["total_steps"]
     custom.STOP_ON_SOLVE = False
     custom.plot_network = lambda *args, **kwargs: None
 
@@ -206,10 +238,10 @@ def run_config(cfg, seed):
         result = custom.train()
         elapsed = time.perf_counter() - t0
 
-    if result.get("env") != ENV_ID:
-        raise RuntimeError(f"Trained on {result.get('env')!r}, expected {ENV_ID!r}")
+    if result.get("env") != run["env_id"]:
+        raise RuntimeError(f"Trained on {result.get('env')!r}, expected {run['env_id']!r}")
     rets = [r for _, r in result["curve"]]
-    return {"seed": seed, "window_means": window_means(result["curve"], WINDOWS),
+    return {"seed": seed, "window_means": window_means(result["curve"], run["windows"]),
             "final_mean100": float(np.mean(rets[-100:])) if rets else 0.0,
             "episodes": len(rets), "time": elapsed}
 
@@ -217,37 +249,61 @@ def run_config(cfg, seed):
 # ──────────────────────────────────────────────
 # Main
 # ──────────────────────────────────────────────
+def parse_args():
+    ap = argparse.ArgumentParser(description="Run the CONFIGS in this file on one environment.")
+    ap.add_argument("env", choices=sorted(PRESETS), help="environment preset")
+    ap.add_argument("--steps", type=int, help="step budget per run (default: preset)")
+    ap.add_argument("--seeds", type=int, default=10, help="number of seeds (default 10)")
+    ap.add_argument("--seed-offset", type=int, default=0, help="first seed (default 0)")
+    ap.add_argument("--workers", type=int, help="worker processes (default: one per core)")
+    return ap.parse_args()
+
+
 if __name__ == "__main__":
+    args = parse_args()
+    preset = PRESETS[args.env]
+    total_steps = args.steps or preset["total_steps"]
+    run = {
+        "env_id": preset["env_id"],
+        "total_steps": total_steps,
+        "windows": sorted({round(total_steps * f) for f in WINDOW_FRACTIONS}),
+        "n_hidden": preset["n_hidden"],
+    }
+    WINDOWS = run["windows"]
+    ENV_ID, TOTAL_STEPS = run["env_id"], run["total_steps"]
+    SEEDS = list(range(args.seed_offset, args.seed_offset + args.seeds))
+    name = f"{EXPERIMENT_NAME}_{args.env}"
+
     env = gym.make(ENV_ID)
     n_in, n_actions = env.observation_space.shape[0], env.action_space.n
     env.close()
 
     tasks = [(i, s) for i in range(len(CONFIGS)) for s in SEEDS]
-    n_workers = N_WORKERS or min(len(tasks), available_cores())
-    print(f"{len(CONFIGS)} configs x {N_SEEDS} seeds = {len(tasks)} runs of "
+    n_workers = args.workers or min(len(tasks), available_cores())
+    print(f"{len(CONFIGS)} configs x {len(SEEDS)} seeds = {len(tasks)} runs of "
           f"{TOTAL_STEPS:,} steps on {ENV_ID}, {n_workers} workers\n", flush=True)
 
     runs = {i: {} for i in range(len(CONFIGS))}
     t_start = time.perf_counter()
     with ProcessPoolExecutor(max_workers=n_workers, initializer=init_worker) as pool:
-        futures = {pool.submit(run_config, CONFIGS[i], s): (i, s) for i, s in tasks}
+        futures = {pool.submit(run_config, CONFIGS[i], run, s): (i, s) for i, s in tasks}
         for k, future in enumerate(as_completed(futures), 1):
             i, s = futures[future]
             r = future.result()
             runs[i][s] = r
             print(f"[{k:3d}/{len(tasks)}] {CONFIGS[i]['name']:12s} seed {s}: "
-                  + ", ".join(f"{w // 1000}k {r['window_means'][w]:6.1f}" for w in WINDOWS)
+                  + ", ".join(f"{w / 1000:g}k {r['window_means'][w]:6.1f}" for w in WINDOWS)
                   + f" | {r['time']:.0f} s", flush=True)
     wall = time.perf_counter() - t_start
 
     # ── Analysis ──────────────────────────────
     boot_rng = np.random.default_rng(0)
     names = [c["name"] for c in CONFIGS]
-    stats = {c["name"]: [net_stats(c, s, n_in, n_actions) for s in SEEDS] for c in CONFIGS}
+    stats = {c["name"]: [net_stats(c, run, s, n_in, n_actions) for s in SEEDS] for c in CONFIGS}
     perf = lambda i, w: [runs[i][s]["window_means"][w] for s in SEEDS]
 
     lines = [
-        f"Experiment: {EXPERIMENT_NAME}   ({datetime.now().isoformat(timespec='seconds')})",
+        f"Experiment: {name}   ({datetime.now().isoformat(timespec='seconds')})",
         f"Git commit: {git_commit()}",
         f"{ENV_ID}, {TOTAL_STEPS:,} steps per run, seeds {SEEDS}, wall time {wall/60:.1f} min",
         "",
@@ -258,7 +314,7 @@ if __name__ == "__main__":
     summary = []
     for i, cfg in enumerate(CONFIGS):
         st = stats[cfg["name"]]
-        settings = effective_settings(cfg)
+        settings = effective_settings(cfg, run)
         diff = {k: v for k, v in settings.items() if cfg.get(k) is not None}
         lines.append(f"  {cfg['name']}: {diff}")
         if "mean_input_fanout" in st[0]:
@@ -300,15 +356,16 @@ if __name__ == "__main__":
 
     os.makedirs(RESULTS_DIR, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_base = os.path.join(RESULTS_DIR, f"{EXPERIMENT_NAME}_{stamp}")
+    out_base = os.path.join(RESULTS_DIR, f"{name}_{stamp}")
     with open(out_base + ".txt", "w", encoding="utf-8") as f:
         f.write(text + "\n")
     with open(out_base + ".json", "w", encoding="utf-8") as f:
         json.dump({
             "setup": {
-                "experiment": EXPERIMENT_NAME, "env_id": ENV_ID, "total_steps": TOTAL_STEPS,
-                "windows": WINDOWS, "seeds": SEEDS, "git_commit": git_commit(),
-                "configs": [dict(c, settings=effective_settings(c), genome=config_genome(c))
+                "experiment": name, "env_preset": args.env, "env_id": ENV_ID,
+                "total_steps": TOTAL_STEPS, "windows": WINDOWS, "seeds": SEEDS,
+                "git_commit": git_commit(),
+                "configs": [dict(c, settings=effective_settings(c, run), genome=config_genome(c))
                             for c in CONFIGS],
                 "ppo": {"rollout": custom.ROLLOUT, "epochs": custom.EPOCHS,
                         "minibatch": custom.MINIBATCH, "lr": custom.LR, "gamma": custom.GAMMA,
