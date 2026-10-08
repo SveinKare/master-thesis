@@ -1,7 +1,19 @@
 """
 Random genome sweep
 ===================
-Choose the environment with PRESET below ("cartpole" or "lunarlander").
+Usage:
+    python genome_sweep.py cartpole                     # fully observable
+    python genome_sweep.py cartpole --memory            # velocities hidden, recurrent policy
+    python genome_sweep.py lunarlander --memory --genomes 15 --steps 200000
+
+Options:
+    --memory            hide velocities from the policy and keep its hidden state across
+                        steps (the memory task). The critic still sees everything.
+    --steps N           step budget per run (default: preset, larger with --memory)
+    --genomes N         number of random genomes (default: preset)
+    --seeds N           seeds per genome (default 3; needed to separate genome effects
+                        from seed noise)
+    --workers N         parallel worker processes (default: one per core)
 
 Question: does the genome space have structure that evolution could use?
 
@@ -35,6 +47,7 @@ import os
 # CPU-only runs: hide the GPU before torch is imported (see compare_ppo.py)
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
+import argparse
 import contextlib
 import io
 import json
@@ -51,37 +64,29 @@ from experiments import available_cores, git_commit, init_worker, to_jsonable
 
 RESULTS_DIR = "results"
 
-# Pick a preset. CartPole reproduces the first sweep (ICC 0.00: too easy for the
-# genome to matter); LunarLander is the harder test of whether it does.
-PRESET = "lunarlander"
+# Per-environment defaults. Memory runs get a larger budget, since learning to
+# use memory takes longer. Budgets are short on purpose: we compare genomes,
+# we don't need to solve the task.
 PRESETS = {
     "cartpole": dict(
-        env_id="CartPole-v1", total_steps=50_000, n_genomes=30, seeds_per_genome=3,
-        n_hidden=48,
+        env_id="CartPole-v1", n_genomes=30, n_hidden=48,
+        total_steps=50_000, memory_total_steps=100_000,
     ),
     "lunarlander": dict(
         env_id="LunarLander-v3",          # "LunarLander-v2" on gymnasium < 1.0
-        total_steps=150_000, n_genomes=15, seeds_per_genome=3,
+        n_genomes=15,
         # Set this to the N_HIDDEN compare_ppo.py printed for LunarLander, so the
         # sweep uses the network size that was validated against the baseline.
         n_hidden=96,
+        total_steps=150_000, memory_total_steps=300_000,
     ),
 }
-_P = PRESETS[PRESET]
-
-EXPERIMENT_NAME  = f"genome_sweep_{PRESET}"
-ENV_ID           = _P["env_id"]
-TOTAL_STEPS      = _P["total_steps"]    # short runs: we compare genomes, not solve the task
-N_GENOMES        = _P["n_genomes"]
-SEEDS_PER_GENOME = _P["seeds_per_genome"]   # needed to separate genome effects from seed noise
-GENOME_SEED      = 12345     # seeds the genome sampler (reproducible sweep)
-N_WORKERS        = None      # None = one per available core (capped at number of runs)
+GENOME_SEED = 12345     # seeds the genome sampler (reproducible sweep)
 
 # ──────────────────────────────────────────────
 # Genome prior: the ranges genomes are sampled from
 # ──────────────────────────────────────────────
 DIMS           = 2
-N_HIDDEN       = _P["n_hidden"]
 MAX_COMPONENTS = 3
 MEAN_RANGE     = 0.5            # region means ~ Uniform(-0.5, 0.5) per axis
 STD_RANGE      = (0.1, 0.6)     # per-axis stds, log-uniform
@@ -113,23 +118,27 @@ def sample_genome(rng):
     }
 
 
-def apply_spec(spec):
-    """Sets module-level network settings for this genome. Call before building a net."""
+def apply_spec(spec, run):
+    """Sets the network and task settings for this genome. Call before building a net.
+    `run` carries the command-line settings explicitly: worker processes re-import
+    this file and don't see the parsed arguments."""
     base.TOPO_SIGMA = spec["topo_sigma"]
     base.LENGTH_SCALE = spec["length_scale"]
     custom.GENOME = spec["genome"]
-    custom.N_HIDDEN = N_HIDDEN
+    custom.N_HIDDEN = run["n_hidden"]
     custom.POLICY_MODE = "spatial"
+    custom.RECURRENT = run["memory"]
+    custom.MASK_VELOCITIES = run["memory"]
 
 
 # ──────────────────────────────────────────────
 # Worker
 # ──────────────────────────────────────────────
-def run_genome(spec, seed):
-    apply_spec(spec)
+def run_genome(spec, run, seed):
+    apply_spec(spec, run)
     custom.SEED = seed
-    custom.ENV_ID = ENV_ID
-    custom.TOTAL_STEPS = TOTAL_STEPS
+    custom.ENV_ID = run["env_id"]
+    custom.TOTAL_STEPS = run["total_steps"]
     custom.STOP_ON_SOLVE = False
     custom.plot_network = lambda *args, **kwargs: None
 
@@ -138,8 +147,9 @@ def run_genome(spec, seed):
         result = custom.train()
         elapsed = time.perf_counter() - t0
 
-    if result.get("env") != ENV_ID or result.get("policy") != "spatial":
-        raise RuntimeError("Run did not use the expected environment/policy.")
+    if (result.get("env") != run["env_id"] or result.get("policy") != "spatial"
+            or result.get("recurrent") != run["memory"] or result.get("masked") != run["memory"]):
+        raise RuntimeError("Run did not use the expected environment/policy/memory settings.")
 
     rets = np.array([r for _, r in result["curve"]], dtype=float)
     return {
@@ -154,11 +164,14 @@ def run_genome(spec, seed):
 # ──────────────────────────────────────────────
 # Network statistics and genome features
 # ──────────────────────────────────────────────
-def net_stats(spec, seed, n_in, n_actions):
-    """Builds the exact network a run with this genome/seed trains, and measures it."""
-    apply_spec(spec)
+def net_stats(spec, run, seed, n_in, n_actions):
+    """Builds the exact network a run with this genome/seed trains, and measures it.
+    n_in is the full observation size; with --memory the policy sees fewer inputs."""
+    apply_spec(spec, run)
+    n_pol = len(custom.policy_obs_indices(run["env_id"], n_in))
     rng = np.random.default_rng(seed)   # same seeding as custom.train()
-    net = base.build_network(spec["genome"], N_HIDDEN, n_in, n_actions, rng, custom.N_STEPS)[0]
+    net = base.build_network(spec["genome"], run["n_hidden"], n_pol, n_actions, rng,
+                             custom.N_STEPS)[0]
     s = base.net_summary(net)
     return {k: s[k] for k in ("effective_params", "hidden_connections",
                               "between_region_connections", "mean_input_fanout",
@@ -248,7 +261,37 @@ def plot_sweep(features, perf, perf_std, path):
 # ──────────────────────────────────────────────
 # Main
 # ──────────────────────────────────────────────
+def parse_args():
+    ap = argparse.ArgumentParser(description="Random genome sweep for the spatial network.")
+    ap.add_argument("env", choices=sorted(PRESETS), help="environment preset")
+    ap.add_argument("--memory", action="store_true",
+                    help="hide velocities and keep the hidden state across steps")
+    ap.add_argument("--steps", type=int, help="step budget per run (default: preset)")
+    ap.add_argument("--genomes", type=int, help="number of genomes (default: preset)")
+    ap.add_argument("--seeds", type=int, default=3, help="seeds per genome (default 3)")
+    ap.add_argument("--workers", type=int, help="worker processes (default: one per core)")
+    return ap.parse_args()
+
+
 if __name__ == "__main__":
+    args = parse_args()
+    preset = PRESETS[args.env]
+    run = {
+        "env_id": preset["env_id"],
+        "memory": args.memory,
+        "n_hidden": preset["n_hidden"],
+        "total_steps": args.steps or preset["memory_total_steps" if args.memory else "total_steps"],
+    }
+    # Module-level names used by the analysis below (main process only)
+    PRESET = args.env
+    EXPERIMENT_NAME = f"genome_sweep_{args.env}" + ("_memory" if args.memory else "")
+    ENV_ID, TOTAL_STEPS, N_HIDDEN = run["env_id"], run["total_steps"], run["n_hidden"]
+    N_GENOMES = args.genomes or preset["n_genomes"]
+    SEEDS_PER_GENOME = args.seeds
+    N_WORKERS = args.workers
+    if SEEDS_PER_GENOME < 2:
+        raise SystemExit("--seeds must be at least 2 to separate genome effects from noise")
+
     env = gym.make(ENV_ID)
     n_in, n_actions = env.observation_space.shape[0], env.action_space.n
     env.close()
@@ -265,7 +308,7 @@ if __name__ == "__main__":
     runs = {g: {} for g in range(N_GENOMES)}
     t_start = time.perf_counter()
     with ProcessPoolExecutor(max_workers=n_workers, initializer=init_worker) as pool:
-        futures = {pool.submit(run_genome, specs[g], s): (g, s) for g, s in tasks}
+        futures = {pool.submit(run_genome, specs[g], run, s): (g, s) for g, s in tasks}
         for i, future in enumerate(as_completed(futures), 1):
             g, s = futures[future]
             r = future.result()
@@ -276,7 +319,8 @@ if __name__ == "__main__":
     wall = time.perf_counter() - t_start
 
     # ── Analysis ──────────────────────────────
-    stats = [[net_stats(specs[g], s, n_in, n_actions) for s in seeds] for g in range(N_GENOMES)]
+    stats = [[net_stats(specs[g], run, s, n_in, n_actions) for s in seeds]
+             for g in range(N_GENOMES)]
     features = [genome_features(specs[g], stats[g]) for g in range(N_GENOMES)]
     scores = np.array([[runs[g][s]["mean_return_over_training"] for s in seeds]
                        for g in range(N_GENOMES)])
@@ -293,6 +337,8 @@ if __name__ == "__main__":
         f"Git commit: {git_commit()}",
         f"{ENV_ID}, {TOTAL_STEPS:,} steps per run, {N_GENOMES} genomes x {SEEDS_PER_GENOME} seeds, "
         f"wall time {wall/60:.1f} min",
+        f"Memory task: {run['memory']} (velocities hidden, hidden state kept across steps)"
+        if run["memory"] else "Memory task: False (full observations, state reset every step)",
         f"Fixed: n_hidden={N_HIDDEN}, dims={DIMS}, n_steps={custom.N_STEPS}, "
         f"divisive_norm={base.DIVISIVE_NORM}, min_degree={base.MIN_DEGREE}, "
         f"critic={custom.CRITIC_MODE}, obs_norm={custom.OBS_NORM}",
@@ -344,7 +390,7 @@ if __name__ == "__main__":
                           "mean_range": MEAN_RANGE, "std_range": STD_RANGE,
                           "proj_range": PROJ_RANGE, "aff_range": AFF_RANGE,
                           "topo_range": TOPO_RANGE, "length_range": LENGTH_RANGE},
-                "preset": PRESET,
+                "preset": PRESET, "memory": run["memory"],
                 "fixed": {"n_steps": custom.N_STEPS, "divisive_norm": base.DIVISIVE_NORM,
                           "n_hidden": N_HIDDEN, "min_degree": base.MIN_DEGREE,
                           "critic": custom.CRITIC_MODE, "obs_norm": custom.OBS_NORM,

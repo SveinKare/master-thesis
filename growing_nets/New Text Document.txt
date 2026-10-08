@@ -1,0 +1,1 @@
+python -m growing_nets.sweep run --task-type permuted_labels --ffcnn --n-genomes 5 --genome-seed 0 --seeds 0 1 2 --n-tasks 200 --workers 12
