@@ -11,7 +11,9 @@ keeps training after the last mutation):
   schedule       start arch, mutations applied on the evolved schedule
   fixed_start    start arch, never grows
   fixed_max      the size-cap architecture (--max-arch), fixed
-  final_scratch  the final evolved architecture, the algorithm's standard random init, fixed
+  final_scratch  the final evolved architecture, randomly initialised and fixed: SB3's own init
+                 for plain layers, PyTorch's default nn.Linear init for residual blocks (the naive
+                 default; no identity/zero-init trick)
 
 Statistics: mean and IQM (interquartile mean: middle 50% of seeds) of final return and AUC per
 condition, plus paired comparisons against schedule, all with 95% bootstrap CIs. Two plots:
@@ -316,6 +318,7 @@ def main() -> None:
     if cli.eval_episodes:
         cfg["eval_episodes"] = cli.eval_episodes
     cfg["conditions"] = cli.conditions
+    cfg["final_scratch_residual_init"] = adapter_for(cfg["algo"]).RESIDUAL_INIT
     cfg["adam"] = cli.adam or cfg.get("adam", "reset")  # runs before --adam existed used reset
     cfg["evo_seed"] = cfg.pop("seed")                    # the evolution run's master seed
     cfg["replay_seed"] = cli.seed if cli.seed is not None else random_seed()

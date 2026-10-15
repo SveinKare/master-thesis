@@ -183,9 +183,16 @@ def restore(model, s: dict) -> None:
     model._n_updates = s["n_updates"]
 
 
+RESIDUAL_INIT = "pytorch_default"  # recorded in replay results
+
+
 def reinit(model) -> None:
-    """SB3's own PPO initialisation (orthogonal with SB3's gains, or PyTorch default if
-    ortho_init=False) for every layer; log_std back to log_std_init."""
+    """Fresh random init of the whole policy, as a from-scratch network would get it:
+    - plain layers: SB3's own PPO init (orthogonal with SB3's gains, or PyTorch default if
+      ortho_init=False);
+    - residual blocks (which SB3 does not have): PyTorch's default nn.Linear init for both
+      layers, i.e. the naive default with no identity/zero-init trick;
+    - log_std back to log_std_init."""
     p = model.policy
     if p.ortho_init:
         gains = {p.features_extractor: np.sqrt(2), p.mlp_extractor: np.sqrt(2),
@@ -196,6 +203,10 @@ def reinit(model) -> None:
         for mod in p.modules():
             if isinstance(mod, nn.Linear):
                 mod.reset_parameters()
+    for mod in p.modules():
+        if isinstance(mod, ops.ResidualBlock):
+            mod.fc1.reset_parameters()
+            mod.fc2.reset_parameters()
     log_std = getattr(p, "log_std", None)
     if isinstance(log_std, torch.Tensor):
         with torch.no_grad():

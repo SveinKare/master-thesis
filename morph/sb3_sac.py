@@ -228,8 +228,12 @@ def restore(model, s: dict) -> None:
     model._n_updates = s["n_updates"]
 
 
+RESIDUAL_INIT = "pytorch_default"  # recorded in replay results
+
+
 def reinit(model) -> None:
-    """SB3's SAC init (PyTorch default) for every Linear layer; critic_target copies critic."""
+    """SB3's SAC init (PyTorch default) for every Linear layer, residual blocks included (the
+    naive default, no identity/zero-init trick); critic_target copies critic."""
     for net in (model.actor, model.critic):
         for mod in net.modules():
             if isinstance(mod, nn.Linear):
