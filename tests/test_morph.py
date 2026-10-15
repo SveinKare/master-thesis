@@ -157,3 +157,143 @@ def test_sac_mutations_preserve_function():
     for p, p_t in zip(model.critic.parameters(), model.critic_target.parameters(), strict=True):
         assert p.shape == p_t.shape
     print(arch_summary(model))
+
+
+def test_sac_adam_keep_carries_state():
+    pytest.importorskip("stable_baselines3")
+    from stable_baselines3 import SAC
+
+    from morph.sb3_sac import Mutation, apply_mutation
+
+    model = SAC("MlpPolicy", "Pendulum-v1", learning_starts=100, buffer_size=5_000,
+                batch_size=64, seed=0, device="cpu", policy_kwargs=dict(net_arch=[16, 16]))
+    model.learn(300)
+
+    def state(opt, p):
+        return {k: v.clone() for k, v in opt.state[p].items()}
+
+    lin0 = model.actor.latent_pi[0]
+    actor_opt, critic_opt = model.actor.optimizer, model.critic.optimizer
+    before_w = state(actor_opt, lin0.weight)
+    crit_p = next(model.critic.parameters())
+    before_c = state(critic_opt, crit_p)
+
+    # widen the first actor layer by 4: rows are appended to lin0.weight
+    apply_mutation(model, Mutation("actor", "widen", 0, 4), seed=0, adam="keep")
+    after_w = model.actor.optimizer.state[lin0.weight]
+    assert lin0.weight.shape[0] == 20
+    torch.testing.assert_close(after_w["exp_avg"][:16], before_w["exp_avg"])
+    torch.testing.assert_close(after_w["exp_avg_sq"][:16], before_w["exp_avg_sq"])
+    assert torch.all(after_w["exp_avg"][16:] == 0)
+    torch.testing.assert_close(after_w["exp_avg_sq"][16:],
+                               torch.full_like(after_w["exp_avg_sq"][16:], float(before_w["exp_avg_sq"].mean())))
+    torch.testing.assert_close(after_w["step"], before_w["step"])
+    # untouched critic parameter: state unchanged
+    after_c = model.critic.optimizer.state[crit_p]
+    for k in before_c:
+        torch.testing.assert_close(after_c[k], before_c[k])
+
+    # a newly inserted layer starts with no state; training still runs
+    apply_mutation(model, Mutation("actor", "deepen", 1), seed=1, adam="keep")
+    new_lin = model.actor.latent_pi[2]
+    assert model.actor.optimizer.state.get(new_lin.weight) is None
+    model.learn(200, reset_num_timesteps=False)
+
+    # reset mode: no state carried over
+    apply_mutation(model, Mutation("actor", "widen", 0, 4), seed=2, adam="reset")
+    assert len(model.actor.optimizer.state) == 0
+
+
+def _pendulum_obs(model, n=64):
+    model.observation_space.seed(0)
+    return torch.as_tensor(np.stack([model.observation_space.sample() for _ in range(n)]))
+
+
+def test_sac_snapshot_restore_roundtrip():
+    pytest.importorskip("stable_baselines3")
+    from stable_baselines3 import SAC
+
+    from morph import sb3_sac
+
+    kw = dict(learning_starts=100, buffer_size=5_000, batch_size=64, device="cpu")
+    model = SAC("MlpPolicy", "Pendulum-v1", seed=0, **kw)
+    model.learn(300)
+    sb3_sac.apply_mutation(model, sb3_sac.Mutation("critic", "widen", 0, 8), seed=0, adam="keep")
+    sb3_sac.apply_mutation(model, sb3_sac.Mutation("actor", "deepen", 1), seed=1, adam="keep")
+    model.learn(200, reset_num_timesteps=False)
+
+    fresh = SAC("MlpPolicy", "Pendulum-v1", seed=1, **kw)
+    sb3_sac.restore(fresh, sb3_sac.snapshot(model))
+    obs = _pendulum_obs(model)
+    act = torch.as_tensor(np.stack([model.action_space.sample() for _ in range(64)]))
+    with torch.no_grad():
+        torch.testing.assert_close(fresh.actor(obs, deterministic=True), model.actor(obs, deterministic=True))
+        for a, b in zip(fresh.critic(obs, act), model.critic(obs, act)):
+            torch.testing.assert_close(a, b)
+    assert fresh.replay_buffer.pos == model.replay_buffer.pos
+    n = model.replay_buffer.pos
+    np.testing.assert_array_equal(fresh.replay_buffer.observations[:n], model.replay_buffer.observations[:n])
+    assert fresh.num_timesteps == model.num_timesteps
+    fresh.learn(100, reset_num_timesteps=False)
+
+
+def test_ppo_mutations_preserve_function():
+    pytest.importorskip("stable_baselines3")
+    from stable_baselines3 import PPO
+
+    from morph import sb3_ppo
+
+    kw = dict(n_steps=256, batch_size=64, device="cpu")
+    model = PPO("MlpPolicy", "Pendulum-v1", seed=0, **kw)
+    model.learn(512)
+    obs = _pendulum_obs(model)
+
+    def outputs(m):
+        with torch.no_grad():
+            d = m.policy.get_distribution(obs).distribution
+            return d.mean, d.stddev, m.policy.predict_values(obs)
+
+    ref = outputs(model)
+    rng = random.Random(0)
+    for i in range(10):
+        mode = rng.choice(ops.MODES)
+        m = rng.choice(sb3_ppo.valid_mutations(model, widen_amount=16, mode=mode))
+        assert m.op != "deepen"  # PPO default activation is Tanh
+        sb3_ppo.apply_mutation(model, m, seed=i, mode=mode, adam=rng.choice(sb3_ppo.ADAM_MODES))
+        for a, b in zip(outputs(model), ref):
+            torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-4, msg=lambda s: f"{m}\n{s}")
+
+    opt_ids = {id(p) for g in model.policy.optimizer.param_groups for p in g["params"]}
+    assert opt_ids == {id(p) for p in model.policy.parameters()}
+    model.learn(512, reset_num_timesteps=False)  # training still runs
+    assert model.num_timesteps == 1024  # learn is exact for multiples of n_steps
+
+    # checkpoint round trip
+    fresh = PPO("MlpPolicy", "Pendulum-v1", seed=1, **kw)
+    sb3_ppo.restore(fresh, sb3_ppo.snapshot(model))
+    for a, b in zip(outputs(fresh), outputs(model)):
+        torch.testing.assert_close(a, b)
+    assert sb3_ppo.arch_summary(fresh)["actor"] == sb3_ppo.arch_summary(model)["actor"]
+    fresh.learn(256, reset_num_timesteps=False)
+
+
+def test_ppo_adam_keep_carries_state():
+    pytest.importorskip("stable_baselines3")
+    from stable_baselines3 import PPO
+
+    from morph import sb3_ppo
+
+    model = PPO("MlpPolicy", "Pendulum-v1", n_steps=256, batch_size=64, seed=0, device="cpu")
+    model.learn(512)
+    opt = model.policy.optimizer
+    lin0 = model.policy.mlp_extractor.policy_net[0]
+    before_w = {k: v.clone() for k, v in opt.state[lin0.weight].items()}
+    before_ls = {k: v.clone() for k, v in opt.state[model.policy.log_std].items()}
+
+    sb3_ppo.apply_mutation(model, sb3_ppo.Mutation("actor", "widen", 0, 8), seed=0, adam="keep")
+    after = model.policy.optimizer.state
+    torch.testing.assert_close(after[lin0.weight]["exp_avg"][:64], before_w["exp_avg"])
+    assert torch.all(after[lin0.weight]["exp_avg"][64:] == 0)
+    for k in before_ls:  # parameter not owned by a Linear layer
+        torch.testing.assert_close(after[model.policy.log_std][k], before_ls[k])
+    model.learn(256, reset_num_timesteps=False)

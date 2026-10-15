@@ -1,4 +1,4 @@
-"""Basic (mu + lambda) evolutionary loop over SAC architectures with Lamarckian inheritance.
+"""Basic (mu + lambda) evolutionary loop over SAC or PPO architectures with Lamarckian inheritance.
 
 Each generation:
   1. every individual trains for --steps-per-gen environment steps (continuing its lineage),
@@ -7,31 +7,48 @@ Each generation:
   3. the top --survivors are kept, and children are made from them round-robin until the
      population is full again.
 
-A child copies its parent's weights, entropy coefficient, replay buffer and step counters,
-then gets one random function-preserving mutation that keeps it within the size cap
-(--max-arch). Adam state is copied, except that a mutation resets it (as in morph.sb3_sac).
+A child copies its parent's trained state (weights, optimizer state, step counters, and for SAC
+the entropy coefficient and replay buffer), then gets one random function-preserving mutation
+that keeps it within the size cap (--max-arch). --adam keep (default) carries optimizer state
+over the mutation for all existing weights; --adam reset restarts it.
+
+--algo picks the algorithm; everything algorithm-specific lives in morph/sb3_sac.py and
+morph/sb3_ppo.py. PPO notes: --steps-per-gen must be a multiple of --n-steps (default 24576 =
+12 rollouts of 2048); PPO's default Tanh activation does not allow `deepen` (use --activation relu).
+
+Seeds: a random master seed is drawn from OS entropy unless --seed is given (use --seed only to
+reproduce a stored run). Every training, evaluation and mutation seed is derived from the master
+seed and the job's (generation, uid), and fixed before the job is sent to a worker, so results do
+not depend on worker scheduling. All seeds, plus library versions, are stored in the results.
+Reproducing a run exactly also needs the same --threads (1 recommended), hardware and libraries.
 
 Parallelism: individuals are trained and evaluated in --workers separate processes (default:
 one per available core, at most --pop). Individuals move between processes as checkpoint files
 in results/<run>_ckpt/, written as <uid>_g<generation>.pt. Training environments are reset at
-the start of each generation.
+the start of each generation. Every job runs in a fresh process. SAC checkpoints hold only the
+filled part of the replay buffer, and float64 observations are stored as float32.
 
-Results go to results/evo_<env>_<timestamp>.json/.txt/.png and are rewritten after every
+Results go to results/evo_<algo>_<env>_<timestamp>.json/.txt/.png and are rewritten after every
 generation. The plot is shown when the run ends. Checkpoints of the final population are kept.
 
 Run from the repo root:
-  python evolve.py                         # Hopper-v5 (needs gymnasium[mujoco])
+  python evolve.py                                    # SAC on Hopper-v5 (needs gymnasium[mujoco])
+  python evolve.py --algo ppo
   python evolve.py --env Pendulum-v1 --pop 4 --survivors 2 --generations 3 --steps-per-gen 2000
+  python evolve.py --algo ppo --env Pendulum-v1 --pop 4 --survivors 2 --generations 3 --steps-per-gen 4096
 """
 from __future__ import annotations
 
 import argparse
-import copy
+import importlib
 import json
 import multiprocessing as mp
 import os
+import platform
 import random
+import secrets
 import subprocess
+import sys
 import time
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -44,13 +61,45 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from matplotlib.ticker import MaxNLocator
-from stable_baselines3 import SAC
 from stable_baselines3.common.evaluation import evaluate_policy
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import DummyVecEnv
+from torch import nn
 
 from morph import ops
-from morph.sb3_sac import ACTOR, Mutation, apply_mutation, arch_summary, replay_history, valid_mutations
+from morph.sb3_sac import ADAM_MODES
+
+ADAPTERS = {"sac": "morph.sb3_sac", "ppo": "morph.sb3_ppo"}
+ACTIVATIONS = {"default": None, "relu": nn.ReLU, "tanh": nn.Tanh}
+
+# Purposes for derive_seed; never reuse a number for a different purpose
+SEED_TRAIN, SEED_EVAL, SEED_MUTATE, SEED_RUN = 1, 2, 3, 4
+
+
+def adapter_for(algo: str):
+    return importlib.import_module(ADAPTERS[algo])
+
+
+def random_seed() -> int:
+    """Fresh master seed from OS entropy."""
+    return secrets.randbits(32)
+
+
+def derive_seed(master: int, *keys: int) -> int:
+    """Deterministic, well-separated 31-bit seed for (master, keys)."""
+    ss = np.random.SeedSequence([master, *keys])
+    return int(ss.generate_state(1, dtype=np.uint32)[0] >> 1)
+
+
+def library_versions() -> dict:
+    from importlib.metadata import PackageNotFoundError, version
+    out = {"python": sys.version.split()[0], "platform": platform.platform()}
+    for pkg in ("torch", "stable-baselines3", "gymnasium", "numpy", "mujoco"):
+        try:
+            out[pkg] = version(pkg)
+        except PackageNotFoundError:
+            out[pkg] = None
+    return out
 
 
 @dataclass
@@ -75,21 +124,29 @@ def _default_workers() -> int:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--algo", choices=sorted(ADAPTERS), default="sac")
     p.add_argument("--env", default="Hopper-v5")
     p.add_argument("--pop", type=int, default=8)
     p.add_argument("--survivors", type=int, default=4)
     p.add_argument("--generations", type=int, default=12)
-    p.add_argument("--steps-per-gen", type=int, default=25_000)
+    p.add_argument("--steps-per-gen", type=int, default=None,
+                   help="default: 25000 (SAC), 12 * --n-steps (PPO)")
     p.add_argument("--eval-episodes", type=int, default=10)
     p.add_argument("--start-arch", type=int, nargs="+", default=[64, 64])
     p.add_argument("--max-arch", type=int, nargs="+", default=[256, 256],
                    help="size cap: parameter count of this fixed architecture")
+    p.add_argument("--activation", choices=sorted(ACTIVATIONS), default="default",
+                   help="hidden activation (default: the algorithm's SB3 default; ReLU for SAC, Tanh for PPO)")
     p.add_argument("--widen", type=int, default=32, help="units added per widen mutation")
     p.add_argument("--mode", choices=ops.MODES, default="zero", help="init of new units")
+    p.add_argument("--adam", choices=ADAM_MODES, default="keep",
+                   help="optimizer state across a mutation (keep: carry over for existing weights)")
     p.add_argument("--buffer-size", type=int, default=None,
-                   help="default: generations * steps-per-gen (i.e. never overwrites)")
-    p.add_argument("--learning-starts", type=int, default=100)
-    p.add_argument("--seed", type=int, default=0)
+                   help="SAC only. Default: generations * steps-per-gen (i.e. never overwrites)")
+    p.add_argument("--learning-starts", type=int, default=100, help="SAC only")
+    p.add_argument("--n-steps", type=int, default=2048, help="PPO only: rollout length")
+    p.add_argument("--seed", type=int, default=None,
+                   help="master seed; only for reproducing a stored run (default: random)")
     p.add_argument("--device", default="cpu")
     p.add_argument("--workers", type=int, default=None,
                    help="parallel processes (default: available cores, at most --pop)")
@@ -97,10 +154,19 @@ def parse_args() -> argparse.Namespace:
     args = p.parse_args()
     if not 1 <= args.survivors < args.pop:
         p.error("need 1 <= survivors < pop")
-    if args.buffer_size is None:
+    if args.steps_per_gen is None:
+        args.steps_per_gen = 25_000 if args.algo == "sac" else 12 * args.n_steps
+    multiple = adapter_for(args.algo).step_multiple(args)
+    if args.steps_per_gen % multiple:
+        p.error(f"--steps-per-gen must be a multiple of {multiple} for {args.algo} "
+                f"(e.g. {max(1, round(args.steps_per_gen / multiple)) * multiple})")
+    if args.algo == "sac" and args.buffer_size is None:
         args.buffer_size = args.generations * args.steps_per_gen
     if args.workers is None:
         args.workers = min(args.pop, _default_workers())
+    args.seed_was_given = args.seed is not None
+    if args.seed is None:
+        args.seed = random_seed()
     return args
 
 
@@ -115,53 +181,57 @@ def git_commit() -> str:
         return "unknown"
 
 
-def make_model(args, seed: int, net_arch=None, buffer_size=None) -> SAC:
-    return SAC("MlpPolicy", args.env, seed=seed,
-               buffer_size=buffer_size or args.buffer_size,
-               learning_starts=args.learning_starts, device=args.device,
-               policy_kwargs=dict(net_arch=list(net_arch or args.start_arch)), verbose=0)
+class Float32Obs(gym.ObservationWrapper):
+    """Cast float64 Box observations (MuJoCo) to float32. Halves replay-buffer memory; the
+    networks receive float32 either way."""
+
+    def __init__(self, env):
+        super().__init__(env)
+        s = env.observation_space
+        self.observation_space = gym.spaces.Box(s.low.astype(np.float32), s.high.astype(np.float32),
+                                                s.shape, np.float32)
+
+    def observation(self, obs):
+        return obs.astype(np.float32)
 
 
-# ----------------------------------------------------------------------------- size cap
-
-def _actor_params(seq, heads) -> int:
-    return ops.n_params(seq) + sum(ops.n_params(h) for h in heads)
-
-
-def _critic_params(qnet, n_critics: int) -> int:
-    return ops.n_params(qnet) * n_critics
+def make_env(env_id: str) -> gym.Env:
+    env = gym.make(env_id)
+    s = env.observation_space
+    if isinstance(s, gym.spaces.Box) and s.dtype == np.float64:
+        env = Float32Obs(env)
+    return Monitor(env)
 
 
-def model_params(model: SAC) -> dict:
-    a = model.actor
-    return {"actor": _actor_params(a.latent_pi, (a.mu, a.log_std)),
-            "critic": _critic_params(model.critic.q_networks[0], len(model.critic.q_networks))}
+def make_model(args, seed: int, net_arch=None, buffer_size=None):
+    """Fresh SB3 model for args.algo (older configs without "algo" are SAC)."""
+    algo = getattr(args, "algo", "sac")
+    adapter = adapter_for(algo)
+    kwargs = adapter.model_kwargs(args)
+    if buffer_size is not None and "buffer_size" in kwargs:
+        kwargs["buffer_size"] = buffer_size
+    policy_kwargs = {"net_arch": list(net_arch or args.start_arch)}
+    act = ACTIVATIONS[getattr(args, "activation", "default")]
+    if act is not None:
+        policy_kwargs["activation_fn"] = act
+    env = DummyVecEnv([lambda: make_env(args.env)])
+    return adapter.ALGO("MlpPolicy", env, seed=seed, device=args.device,
+                        policy_kwargs=policy_kwargs, verbose=0, **kwargs)
 
+
+# ----------------------------------------------------------------------------- mutations
 
 def size_caps(args) -> dict:
-    ref = make_model(args, seed=0, net_arch=args.max_arch, buffer_size=1)
-    caps = model_params(ref)
+    ref = make_model(args, seed=args.seed, net_arch=args.max_arch, buffer_size=1)  # counts only
+    caps = adapter_for(args.algo).net_params(ref)
     ref.env.close()
     return caps
 
 
-def params_after(model: SAC, m: Mutation, mode: str) -> int:
-    """Parameter count of m.net if m were applied (computed on throwaway copies)."""
-    g = torch.Generator().manual_seed(0)
-    if m.net == ACTOR:
-        seq = copy.deepcopy(model.actor.latent_pi)
-        heads = (copy.deepcopy(model.actor.mu), copy.deepcopy(model.actor.log_std))
-        ops.apply(seq, m.op, m.pos, m.amount, heads=heads, mode=mode, generator=g)
-        return _actor_params(seq, heads)
-    seq = copy.deepcopy(model.critic.q_networks[0])
-    ops.apply(seq, m.op, m.pos, m.amount, mode=mode, generator=g)
-    return _critic_params(seq, len(model.critic.q_networks))
-
-
-def pick_mutation(model: SAC, caps: dict, args, rng: random.Random) -> Mutation | None:
+def pick_mutation(adapter, model, caps: dict, args, rng: random.Random):
     """Uniform over (network, op type), then over positions; first one under the cap wins."""
     groups = defaultdict(list)
-    for m in valid_mutations(model, widen_amount=args.widen, mode=args.mode):
+    for m in adapter.valid_mutations(model, widen_amount=args.widen, mode=args.mode):
         groups[(m.net, m.op)].append(m)
     keys = list(groups)
     rng.shuffle(keys)
@@ -169,49 +239,20 @@ def pick_mutation(model: SAC, caps: dict, args, rng: random.Random) -> Mutation 
         cands = groups[k]
         rng.shuffle(cands)
         for m in cands:
-            if params_after(model, m, args.mode) <= caps[m.net]:
+            if adapter.params_after(model, m, args.mode) <= caps[m.net]:
                 return m
     return None
-
-
-# ----------------------------------------------------------------------------- checkpoints
-
-def snapshot(model: SAC) -> dict:
-    has_ent = getattr(model, "log_ent_coef", None) is not None
-    return {
-        "history": list(getattr(model, "morph_history", [])),
-        "policy": model.policy.state_dict(),
-        "actor_opt": model.actor.optimizer.state_dict(),
-        "critic_opt": model.critic.optimizer.state_dict(),
-        "log_ent_coef": model.log_ent_coef.detach().clone() if has_ent else None,
-        "ent_opt": model.ent_coef_optimizer.state_dict() if has_ent else None,
-        "replay_buffer": model.replay_buffer,
-        "num_timesteps": model.num_timesteps,
-        "n_updates": model._n_updates,
-    }
-
-
-def restore(model: SAC, s: dict) -> None:
-    replay_history(model, s["history"])            # same architecture (rebuilds optimizers)
-    model.policy.load_state_dict(s["policy"])      # actor, critic, critic_target
-    model.actor.optimizer.load_state_dict(s["actor_opt"])
-    model.critic.optimizer.load_state_dict(s["critic_opt"])
-    if s["log_ent_coef"] is not None:
-        with torch.no_grad():
-            model.log_ent_coef.copy_(s["log_ent_coef"])
-        model.ent_coef_optimizer.load_state_dict(s["ent_opt"])
-    model.replay_buffer = s["replay_buffer"]
-    model.num_timesteps = s["num_timesteps"]
-    model._n_updates = s["n_updates"]
 
 
 # ----------------------------------------------------------------------------- worker
 
 def _init_worker(threads: int) -> None:
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # deterministic cuBLAS (GPU only)
     torch.set_num_threads(threads)
+    torch.use_deterministic_algorithms(True, warn_only=True)
 
 
-def evaluate(model: SAC, eval_env, seed: int, n_episodes: int) -> tuple[float, float]:
+def evaluate(model, eval_env, seed: int, n_episodes: int) -> tuple[float, float]:
     eval_env.seed(seed)  # applied at the first reset; later resets follow deterministically
     rewards, _ = evaluate_policy(model, eval_env, n_eval_episodes=n_episodes,
                                  deterministic=True, return_episode_rewards=True)
@@ -221,29 +262,35 @@ def evaluate(model: SAC, eval_env, seed: int, n_episodes: int) -> tuple[float, f
 def run_job(job: dict, cfg: dict) -> dict:
     """Build/restore one individual, optionally mutate it, train, evaluate, checkpoint."""
     args = argparse.Namespace(**cfg)
+    adapter = adapter_for(args.algo)
     t0 = time.time()
-    model = make_model(args, seed=args.seed * 1_000_000 + job["gen"] * 10_000 + job["uid"])
+    seeds = {"train_seed": derive_seed(args.seed, SEED_TRAIN, job["gen"], job["uid"]),
+             "eval_seed": derive_seed(args.seed, SEED_EVAL, job["gen"]),  # shared within a generation
+             "mutation_seed": None}
+    model = make_model(args, seed=seeds["train_seed"])
     mutation = None
     if job["src"] is not None:
-        restore(model, torch.load(job["src"], map_location=args.device, weights_only=False))
+        state = torch.load(job["src"], map_location=args.device, weights_only=False)
+        adapter.restore(model, state)
+        del state  # free the loaded copy before training
         if job["mutate"]:
-            rng = random.Random(args.seed * 1_000_003 + job["uid"])
-            m = pick_mutation(model, job["caps"], args, rng)
+            seeds["mutation_seed"] = derive_seed(args.seed, SEED_MUTATE, job["uid"])
+            rng = random.Random(seeds["mutation_seed"])
+            m = pick_mutation(adapter, model, job["caps"], args, rng)
             if m is not None:
-                apply_mutation(model, m, seed=rng.randrange(2**31), mode=args.mode)
+                adapter.apply_mutation(model, m, seed=rng.randrange(2**31), mode=args.mode, adam=args.adam)
                 mutation = asdict(m)
 
     model.learn(args.steps_per_gen, reset_num_timesteps=False)
 
-    eval_env = DummyVecEnv([lambda: Monitor(gym.make(args.env))])
-    fitness, fitness_std = evaluate(model, eval_env, seed=args.seed * 1000 + job["gen"],
+    eval_env = DummyVecEnv([lambda: make_env(args.env)])
+    fitness, fitness_std = evaluate(model, eval_env, seed=seeds["eval_seed"],
                                     n_episodes=args.eval_episodes)
     eval_env.close()
 
-    torch.save(snapshot(model), job["dst"])
+    torch.save(adapter.snapshot(model), job["dst"])
     info = {"fitness": fitness, "fitness_std": fitness_std, "num_timesteps": model.num_timesteps,
-            "mutation": mutation, "seconds": time.time() - t0,
-            **model_params(model), **arch_summary(model)}
+            "mutation": mutation, **seeds, "seconds": time.time() - t0, **adapter.arch_summary(model)}
     model.env.close()
     return info
 
@@ -259,6 +306,8 @@ def save(record: dict, base: Path) -> None:
     Path(f"{base}.json").write_text(json.dumps(record, indent=2))
     lines = [f"git commit: {record['git_commit']}",
              f"started:    {record['started']}",
+             f"seed:       {record['config']['seed']} (master; all other seeds derive from it)",
+             f"versions:   {json.dumps(record['versions'])}",
              f"config:     {json.dumps(record['config'])}",
              f"size caps:  {record['size_caps']}", ""]
     for g in record["generations"]:
@@ -283,7 +332,7 @@ def plot(record: dict, base: Path) -> None:
     ax.plot(gens, best, marker="s", linestyle="--", label="best individual")
     ax.set_xlabel("generation")
     ax.set_ylabel(f"return (mean of {n} eval episodes)")
-    ax.set_title(f"{record['config']['env']}: SAC + morphism evolution")
+    ax.set_title(f"{record['config']['env']}: {record['config']['algo'].upper()} + morphism evolution")
     ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     ax.grid(alpha=0.3)
     ax.legend()
@@ -301,23 +350,28 @@ def main() -> None:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     out = Path("results")
     out.mkdir(exist_ok=True)
-    base = out / f"evo_{args.env}_{stamp}"
+    base = out / f"evo_{args.algo}_{args.env}_{stamp}"
     ckpt_dir = Path(f"{base}_ckpt")
     ckpt_dir.mkdir()
 
     caps = size_caps(args)
-    record = {"config": cfg, "git_commit": git_commit(), "started": stamp,
+    record = {"config": cfg, "git_commit": git_commit(), "started": stamp, "versions": library_versions(),
               "size_caps": caps, "checkpoints": str(ckpt_dir), "generations": []}
-    print(f"{args.env}: pop {args.pop}, {args.generations} generations x {args.steps_per_gen} steps, "
-          f"{args.workers} worker processes", flush=True)
+    print(f"{args.algo.upper()} on {args.env}: pop {args.pop}, {args.generations} generations x "
+          f"{args.steps_per_gen} steps, {args.workers} worker processes, adam={args.adam}, "
+          f"master seed {args.seed}{' (given)' if args.seed_was_given else ' (random)'}", flush=True)
+    if args.threads != 1:
+        print("WARNING: --threads > 1 can make CPU results non-reproducible", flush=True)
 
     pop = [Individual(uid, None) for uid in range(args.pop)]
     next_uid = args.pop
     t_start = time.time()
     total_jobs = args.generations * args.pop
 
+    # max_tasks_per_child=1: a fresh process per job, so no memory carries over between jobs
     with ProcessPoolExecutor(max_workers=args.workers, mp_context=mp.get_context("spawn"),
-                             initializer=_init_worker, initargs=(args.threads,)) as pool:
+                             initializer=_init_worker, initargs=(args.threads,),
+                             max_tasks_per_child=1) as pool:
         for gen in range(args.generations):
             t0 = time.time()
             futures = {}
@@ -353,9 +407,10 @@ def main() -> None:
             })
             save(record, base)
             g = record["generations"][-1]
+            b = g["individuals"][0]
             print(f"gen {gen + 1:3d}/{args.generations}  mean {g['mean']:9.1f} ± {g['std']:7.1f}  "
                   f"best {g['best']:9.1f}  ({_fmt(g['seconds'])})  "
-                  f"best arch: actor [{g['individuals'][0]['actor']}]", flush=True)
+                  f"best arch: actor [{b['actor']}] critic [{b['critic']}]", flush=True)
 
             if gen == args.generations - 1:
                 break
