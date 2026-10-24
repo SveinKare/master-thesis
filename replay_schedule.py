@@ -3,17 +3,24 @@
 Takes the results JSON of an evolve.py run and one individual from its final generation
 (default: the best). Its lineage defines a schedule: start from --start-arch and apply each
 ancestral mutation at the step where it happened during evolution. That schedule is then
-trained as one ordinary SAC run, with no population and no selection, on new seeds. Every
+trained as one ordinary SAC/PPO run, with no population and no selection, on new seeds. Every
 condition below uses the same seeds and the same step budget (--total-steps, default one
 lineage: generations * steps-per-gen; with a longer budget, the schedule's final architecture
 keeps training after the last mutation):
 
-  schedule       start arch, mutations applied on the evolved schedule
-  fixed_start    start arch, never grows
-  fixed_max      the size-cap architecture (--max-arch), fixed
-  final_scratch  the final evolved architecture, randomly initialised and fixed: SB3's own init
-                 for plain layers, PyTorch's default nn.Linear init for residual blocks (the naive
-                 default; no identity/zero-init trick)
+  schedule (s)       start arch, mutations applied on the evolved schedule
+  baseline (b)       SB3's own default network for the algorithm ([64, 64] for PPO, [256, 256]
+                     for SAC), fixed: the standard SB3 agent
+  final_scratch (fs) the final evolved architecture, randomly initialised and fixed: SB3's own
+                     init for plain layers, PyTorch's default nn.Linear init for residual blocks
+                     (the naive default; no identity/zero-init trick)
+
+Hyperparameters, activation and normalisation follow the evolution run (SB3 defaults otherwise),
+so only the architecture differs between conditions.
+
+Output names: <out-dir>/replay_<algo>_<env>_<conditions>_<timestamp>.json/.txt/.png/_iqm.png, with
+the conditions abbreviated as above (e.g. s-b-fs). The name is reserved atomically when the run
+starts; if it is already taken (e.g. two jobs started in the same second), _2, _3, ... is appended.
 
 Statistics: mean and IQM (interquartile mean: middle 50% of seeds) of final return and AUC per
 condition, plus paired comparisons against schedule, all with 95% bootstrap CIs. Two plots:
@@ -22,7 +29,7 @@ condition, plus paired comparisons against schedule, all with 95% bootstrap CIs.
 Works for SAC and PPO runs (the algorithm is read from the evolution run's config). For PPO,
 --total-steps and --eval-every must be multiples of the rollout length (n_steps).
 
-schedule vs fixed_max isolates what the growth schedule does without selection.
+schedule vs baseline compares the growth schedule (without selection) with the standard SB3 agent.
 schedule vs final_scratch separates growing into an architecture from simply having it.
 
 Seeds: --seeds N gives N random training seeds. They, the evaluation episode seeds and the
@@ -37,13 +44,14 @@ points, unlike in evolve.py.
 
 Run from the repo root:
   python replay_schedule.py results/evo_Hopper-v5_<timestamp>.json
-  python replay_schedule.py <json> --seeds 5 --conditions schedule fixed_max
+  python replay_schedule.py <json> --seeds 5 --conditions schedule baseline
 """
 from __future__ import annotations
 
 import argparse
 import json
 import multiprocessing as mp
+import os
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime
@@ -51,13 +59,14 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
-from stable_baselines3.common.vec_env import DummyVecEnv
 
 from evolve import (SEED_EVAL, SEED_RUN, _default_workers, _fmt, _init_worker, adapter_for, derive_seed,
-                    evaluate, git_commit, library_versions, make_env, make_model, random_seed)
+                    evaluate, git_commit, library_versions, make_eval_env, make_model, random_seed,
+                    sync_eval_env)
 from morph.sb3_sac import ADAM_MODES, Mutation
 
-CONDITIONS = ("schedule", "fixed_start", "fixed_max", "final_scratch")
+COND_ABBREV = {"schedule": "s", "baseline": "b", "final_scratch": "fs"}
+CONDITIONS = tuple(COND_ABBREV)
 SEED_BOOTSTRAP = 5  # purpose key for derive_seed (evolve.py uses 1-4)
 
 
@@ -102,8 +111,7 @@ def run_condition(job: dict, cfg: dict, schedule: list[dict]) -> dict:
     adapter = adapter_for(args.algo)
     t0 = time.time()
     cond, seed = job["condition"], job["seed"]
-    net_arch = args.max_arch if cond == "fixed_max" else args.start_arch
-    model = make_model(args, seed=seed, net_arch=net_arch)
+    model = make_model(args, seed=seed, baseline_arch=(cond == "baseline"))
     if cond == "final_scratch":
         adapter.replay_history(model, schedule)
         adapter.reinit(model)  # the algorithm's standard initialisation
@@ -116,7 +124,7 @@ def run_condition(job: dict, cfg: dict, schedule: list[dict]) -> dict:
     pending = sorted(schedule, key=lambda h: h["step"]) if cond == "schedule" else []
     boundaries = sorted(set(eval_points) | {h["step"] for h in pending if 0 < h["step"] < total})
 
-    eval_env = DummyVecEnv([lambda: make_env(args.env)])
+    eval_env = make_eval_env(args, model)
     # mutations at step 0 (none in normal runs: generation 1 has no children)
     while pending and pending[0]["step"] <= 0:
         _apply(adapter, model, pending.pop(0), args.adam)
@@ -127,6 +135,7 @@ def run_condition(job: dict, cfg: dict, schedule: list[dict]) -> dict:
         if b in eval_points:  # evaluate before mutating, as in evolve.py
             k = eval_points.index(b)
             eval_seed = derive_seed(args.replay_seed, SEED_EVAL, job["seed_index"], k)
+            sync_eval_env(eval_env, model)  # current normalisation statistics, if any
             mean, std = evaluate(model, eval_env, seed=eval_seed, n_episodes=args.eval_episodes)
             curve.append({"step": b, "mean": mean, "std": std, "eval_seed": eval_seed})
         while pending and pending[0]["step"] <= model.num_timesteps:
@@ -235,7 +244,7 @@ def save(record: dict, base: Path) -> None:
     Path(f"{base}.txt").write_text("\n".join(lines) + "\n")
 
 
-def plot_curves(record: dict, path: str, stat: str) -> None:
+def plot_curves(record: dict, path: str, stat: str, metadata: dict | None = None) -> None:
     """Learning curves across seeds: `stat` (mean or IQM) per evaluation point, 95% bootstrap CI."""
     master = record["config"]["replay_seed"]
     stat_idx = STATS.index(stat)
@@ -261,7 +270,7 @@ def plot_curves(record: dict, path: str, stat: str) -> None:
     ax.grid(alpha=0.3)
     ax.legend()
     fig.tight_layout()
-    fig.savefig(path, dpi=150)
+    fig.savefig(path, dpi=150, metadata=metadata)  # PNG text chunks, e.g. seeds and source
 
 
 def plot(record: dict, base: Path) -> None:
@@ -289,8 +298,22 @@ def parse_args() -> argparse.Namespace:
                    help="default: the larger of the run's buffer size and --total-steps")
     p.add_argument("--eval-every", type=int, default=None, help="default: steps-per-gen of the run")
     p.add_argument("--eval-episodes", type=int, default=None, help="default: same as the run")
+    p.add_argument("--out-dir", default="results", help="directory for results (created if missing)")
     p.add_argument("--workers", type=int, default=None)
     return p.parse_args()
+
+
+def reserve_base(base: Path) -> Path:
+    """Atomically claim <base>.json (O_EXCL), appending _2, _3, ... if taken, so parallel jobs
+    never write to the same files."""
+    n = 1
+    while True:
+        cand = base if n == 1 else Path(f"{base}_{n}")
+        try:
+            os.close(os.open(f"{cand}.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return cand
+        except FileExistsError:
+            n += 1
 
 
 def main() -> None:
@@ -301,7 +324,11 @@ def main() -> None:
     uid = cli.uid if cli.uid is not None else max(final_gen, key=lambda i: i["fitness"])["uid"]
     schedule = lineage_schedule(evo, uid)
 
-    cfg.setdefault("algo", "sac")  # runs made before --algo existed were SAC
+    cfg.setdefault("algo", "sac")        # runs made before --algo existed were SAC
+    cfg.setdefault("normalize", False)   # runs made before normalisation existed
+    if cfg.get("hyperparams") == "zoo":
+        raise SystemExit("this evolution run used RL Zoo hyperparameters, which this version no longer "
+                         f"supports; replay it with the code at its recorded git commit ({evo.get('git_commit')})")
     lineage = cfg["generations"] * cfg["steps_per_gen"]
     cfg["total_steps"] = cli.total_steps or lineage
     if cfg["algo"] == "sac":
@@ -315,6 +342,8 @@ def main() -> None:
     for name in ("total_steps", "eval_every"):
         if cfg[name] % multiple:
             raise SystemExit(f"--{name.replace('_', '-')} must be a multiple of {multiple} for {cfg['algo']}")
+    if any(h["step"] % multiple for h in schedule):
+        raise SystemExit(f"schedule mutation steps are not multiples of the rollout length {multiple}")
     if cli.eval_episodes:
         cfg["eval_episodes"] = cli.eval_episodes
     cfg["conditions"] = cli.conditions
@@ -329,15 +358,16 @@ def main() -> None:
     workers = cli.workers or min(len(jobs), _default_workers())
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out = Path("results")
-    out.mkdir(exist_ok=True)
-    base = out / f"replay_{cfg['algo']}_{cfg['env']}_{stamp}"
+    out = Path(cli.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    tag = "-".join(COND_ABBREV[c] for c in cli.conditions)
+    base = reserve_base(out / f"replay_{cfg['algo']}_{cfg['env']}_{tag}_{stamp}")
     record = {"git_commit": git_commit(), "started": stamp, "versions": library_versions(),
               "source": cli.evo_json, "uid": uid, "config": cfg, "seeds": seeds,
               "schedule": schedule, "results": []}
     print(f"Replaying {cfg['algo'].upper()} uid {uid} ({len(schedule)} mutations) from {cli.evo_json}: "
           f"{len(cli.conditions)} conditions x {cli.seeds} seeds = {len(jobs)} runs of "
-          f"{cfg['total_steps']} steps (lineage {lineage}), adam={cfg['adam']}, "
+          f"{cfg['total_steps']} steps (lineage {lineage}), adam={cfg['adam']}, normalize={cfg['normalize']}, "
           f"master seed {cfg['replay_seed']}{' (given)' if cli.seed is not None else ' (random)'}, "
           f"{workers} worker processes", flush=True)
     if cfg["threads"] != 1:

@@ -1,45 +1,64 @@
-"""Basic (mu + lambda) evolutionary loop over SAC or PPO architectures with Lamarckian inheritance.
+"""(mu + lambda) evolutionary loop over SAC or PPO architectures with Lamarckian inheritance.
 
+Each individual is a group of --replicas fully separate agents ("replicas") that share one
+architecture and mutation sequence but train with their own seeds and keep their own weights.
 Each generation:
-  1. every individual trains for --steps-per-gen environment steps (continuing its lineage),
-  2. every individual is evaluated over --eval-episodes deterministic episodes. All individuals
-     in a generation get the same episode seeds, so they face the same start states,
-  3. the top --survivors are kept, and children are made from them round-robin until the
+  1. every replica trains for --steps-per-gen environment steps (continuing its own lineage),
+  2. every replica is evaluated over --eval-episodes deterministic episodes. All replicas of all
+     individuals in a generation get the same episode seeds, so they face the same start states,
+  3. fitness of an individual = --fitness-agg (IQM or mean) over its replicas of each replica's
+     mean of its last --fitness-window evaluations,
+  4. the top --survivors are kept, and children are made from them round-robin until the
      population is full again.
 
-A child copies its parent's trained state (weights, optimizer state, step counters, and for SAC
-the entropy coefficient and replay buffer), then gets one random function-preserving mutation
-that keeps it within the size cap (--max-arch). --adam keep (default) carries optimizer state
-over the mutation for all existing weights; --adam reset restarts it.
+A child's replica r copies the trained state of its parent's replica r (weights, optimizer state,
+step counters, evaluation history, and for SAC the entropy coefficient and replay buffer). The
+child then gets one random function-preserving mutation within the size cap (--max-arch). The
+mutation choice is identical for all replicas (it depends only on the shared architecture and a
+seed per individual); the random weights of new units differ per replica. --adam keep (default)
+carries optimizer state over the mutation for all existing weights; --adam reset restarts it.
+Inherited evaluation history means a child's first fitness still averages in its parent's last
+evaluation(s) when --fitness-window > 1.
+
+IQM drops floor(k/4) replicas at each end, so with fewer than 4 replicas it equals the mean.
 
 --algo picks the algorithm; everything algorithm-specific lives in morph/sb3_sac.py and
-morph/sb3_ppo.py. PPO notes: --steps-per-gen must be a multiple of --n-steps (default 24576 =
-12 rollouts of 2048); PPO's default Tanh activation does not allow `deepen` (use --activation relu).
+morph/sb3_ppo.py. All other hyperparameters are SB3's defaults.
+
+Normalisation (default on; --no-normalize turns it off): observations and rewards are normalised
+with SB3's VecNormalize at its defaults (running statistics computed online from the agent's own
+experience; clip 10; gamma 0.99, the default gamma of both algorithms). The statistics are part of
+each replica's state (saved, restored and inherited). Evaluation uses frozen statistics and reports
+raw returns.
+
+PPO notes: --steps-per-gen must be a multiple of --n-steps (default 24576 = 12 rollouts of 2048);
+PPO's default Tanh activation does not allow `deepen` (use --activation relu).
 
 Seeds: a random master seed is drawn from OS entropy unless --seed is given (use --seed only to
 reproduce a stored run). Every training, evaluation and mutation seed is derived from the master
-seed and the job's (generation, uid), and fixed before the job is sent to a worker, so results do
-not depend on worker scheduling. All seeds, plus library versions, are stored in the results.
-Reproducing a run exactly also needs the same --threads (1 recommended), hardware and libraries.
+seed and the job's (generation, uid, replica), and fixed before the job is sent to a worker, so
+results do not depend on worker scheduling. All seeds, plus library versions, are stored in the
+results. Reproducing a run exactly also needs the same --threads (1 recommended), hardware and
+libraries.
 
-Parallelism: individuals are trained and evaluated in --workers separate processes (default:
-one per available core, at most --pop). Individuals move between processes as checkpoint files
-in results/<run>_ckpt/, written as <uid>_g<generation>.pt. Training environments are reset at
-the start of each generation. Every job runs in a fresh process. SAC checkpoints hold only the
-filled part of the replay buffer, and float64 observations are stored as float32.
+Parallelism: replicas are trained and evaluated in --workers separate processes (default: one per
+available core, at most pop * replicas). Replicas move between processes as checkpoint files in
+<out-dir>/<run>_ckpt/, written as <uid>_r<replica>_g<generation>.pt. Training environments are
+reset at the start of each generation. Every job runs in a fresh process. SAC checkpoints hold
+only the filled part of the replay buffer, and float64 observations are stored as float32.
 
-Results go to results/evo_<algo>_<env>_<timestamp>.json/.txt/.png and are rewritten after every
+Results go to <out-dir>/evo_<algo>_<env>_<timestamp>.json/.txt/.png and are rewritten after every
 generation. The plot is shown when the run ends. Checkpoints of the final population are kept.
 
 Run from the repo root:
   python evolve.py                                    # SAC on Hopper-v5 (needs gymnasium[mujoco])
-  python evolve.py --algo ppo
-  python evolve.py --env Pendulum-v1 --pop 4 --survivors 2 --generations 3 --steps-per-gen 2000
-  python evolve.py --algo ppo --env Pendulum-v1 --pop 4 --survivors 2 --generations 3 --steps-per-gen 4096
+  python evolve.py --algo ppo --env Ant-v5 --replicas 3
+  python evolve.py --env Pendulum-v1 --pop 4 --survivors 2 --generations 3 --steps-per-gen 2000 --replicas 2
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import importlib
 import json
 import multiprocessing as mp
@@ -63,7 +82,7 @@ import torch
 from matplotlib.ticker import MaxNLocator
 from stable_baselines3.common.evaluation import evaluate_policy
 from stable_baselines3.common.monitor import Monitor
-from stable_baselines3.common.vec_env import DummyVecEnv
+from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 from torch import nn
 
 from morph import ops
@@ -71,9 +90,11 @@ from morph.sb3_sac import ADAM_MODES
 
 ADAPTERS = {"sac": "morph.sb3_sac", "ppo": "morph.sb3_ppo"}
 ACTIVATIONS = {"default": None, "relu": nn.ReLU, "tanh": nn.Tanh}
+FITNESS_AGGS = ("iqm", "mean")
 
 # Purposes for derive_seed; never reuse a number for a different purpose
-SEED_TRAIN, SEED_EVAL, SEED_MUTATE, SEED_RUN = 1, 2, 3, 4
+# (replay_schedule.py uses 5 for bootstrap seeds)
+SEED_TRAIN, SEED_EVAL, SEED_MUTATE, SEED_RUN, SEED_MUTATE_INIT = 1, 2, 3, 4, 6
 
 
 def adapter_for(algo: str):
@@ -102,15 +123,32 @@ def library_versions() -> dict:
     return out
 
 
+def aggregate(values, how: str) -> float:
+    """Mean, or IQM (drops floor(n/4) values at each end, as rliable does)."""
+    x = np.sort(np.asarray(values, dtype=float))
+    if how == "mean":
+        return float(x.mean())
+    k = int(0.25 * len(x))
+    return float(x[k:len(x) - k].mean())
+
+
 @dataclass
 class Individual:
     uid: int
     parent: int | None
-    src: str | None = None      # checkpoint to start this generation from (None = fresh model)
-    mutate: bool = False        # apply one mutation after loading src (new children only)
-    ckpt: str | None = None     # checkpoint written at the end of the latest generation
+    k: int                                    # number of replicas
+    mutate: bool = False                      # apply one mutation after loading src (new children only)
+    src: list = field(default_factory=list)   # per replica: checkpoint to start from (None = fresh)
+    ckpt: list = field(default_factory=list)  # per replica: checkpoint written this generation
+    hist: list = field(default_factory=list)  # per replica: evaluation returns of its lineage
     fitness: float = float("nan")
-    info: dict = field(default_factory=dict)
+    rinfo: list = field(default_factory=list)  # per replica: info returned by the worker
+
+    def __post_init__(self):
+        self.src = self.src or [None] * self.k
+        self.ckpt = self.ckpt or [None] * self.k
+        self.hist = self.hist or [[] for _ in range(self.k)]
+        self.rinfo = self.rinfo or [None] * self.k
 
 
 # ----------------------------------------------------------------------------- setup
@@ -131,6 +169,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--generations", type=int, default=12)
     p.add_argument("--steps-per-gen", type=int, default=None,
                    help="default: 25000 (SAC), 12 * --n-steps (PPO)")
+    p.add_argument("--replicas", type=int, default=3,
+                   help="separate agents per individual (same architecture, own seeds and weights)")
+    p.add_argument("--fitness-window", type=int, default=2,
+                   help="per replica: mean of its lineage's last W evaluations")
+    p.add_argument("--fitness-agg", choices=FITNESS_AGGS, default="iqm",
+                   help="aggregation over replicas (IQM equals mean for fewer than 4 replicas)")
     p.add_argument("--eval-episodes", type=int, default=10)
     p.add_argument("--start-arch", type=int, nargs="+", default=[64, 64])
     p.add_argument("--max-arch", type=int, nargs="+", default=[256, 256],
@@ -141,6 +185,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--mode", choices=ops.MODES, default="zero", help="init of new units")
     p.add_argument("--adam", choices=ADAM_MODES, default="keep",
                    help="optimizer state across a mutation (keep: carry over for existing weights)")
+    p.add_argument("--no-normalize", dest="normalize", action="store_false",
+                   help="turn off observation/reward normalisation (VecNormalize)")
     p.add_argument("--buffer-size", type=int, default=None,
                    help="SAC only. Default: generations * steps-per-gen (i.e. never overwrites)")
     p.add_argument("--learning-starts", type=int, default=100, help="SAC only")
@@ -148,12 +194,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=None,
                    help="master seed; only for reproducing a stored run (default: random)")
     p.add_argument("--device", default="cpu")
+    p.add_argument("--out-dir", default="results",
+                   help="directory for results and checkpoints (created if missing)")
     p.add_argument("--workers", type=int, default=None,
-                   help="parallel processes (default: available cores, at most --pop)")
+                   help="parallel processes (default: available cores, at most pop * replicas)")
     p.add_argument("--threads", type=int, default=1, help="torch CPU threads per worker")
     args = p.parse_args()
     if not 1 <= args.survivors < args.pop:
         p.error("need 1 <= survivors < pop")
+    if args.replicas < 1 or args.fitness_window < 1:
+        p.error("--replicas and --fitness-window must be >= 1")
     if args.steps_per_gen is None:
         args.steps_per_gen = 25_000 if args.algo == "sac" else 12 * args.n_steps
     multiple = adapter_for(args.algo).step_multiple(args)
@@ -163,7 +213,7 @@ def parse_args() -> argparse.Namespace:
     if args.algo == "sac" and args.buffer_size is None:
         args.buffer_size = args.generations * args.steps_per_gen
     if args.workers is None:
-        args.workers = min(args.pop, _default_workers())
+        args.workers = min(args.pop * args.replicas, _default_workers())
     args.seed_was_given = args.seed is not None
     if args.seed is None:
         args.seed = random_seed()
@@ -203,20 +253,69 @@ def make_env(env_id: str) -> gym.Env:
     return Monitor(env)
 
 
-def make_model(args, seed: int, net_arch=None, buffer_size=None):
-    """Fresh SB3 model for args.algo (older configs without "algo" are SAC)."""
+def make_model(args, seed: int, net_arch=None, buffer_size=None, baseline_arch: bool = False):
+    """Fresh SB3 model for args.algo with SB3's default hyperparameters (older configs without
+    "algo"/"normalize" are SAC without normalisation).
+
+    net_arch: hidden layers (default args.start_arch). baseline_arch=True instead uses SB3's own
+    default network for the algorithm."""
     algo = getattr(args, "algo", "sac")
     adapter = adapter_for(algo)
     kwargs = adapter.model_kwargs(args)
     if buffer_size is not None and "buffer_size" in kwargs:
         kwargs["buffer_size"] = buffer_size
-    policy_kwargs = {"net_arch": list(net_arch or args.start_arch)}
+    policy_kwargs = {} if baseline_arch else {"net_arch": list(net_arch or args.start_arch)}
     act = ACTIVATIONS[getattr(args, "activation", "default")]
     if act is not None:
         policy_kwargs["activation_fn"] = act
     env = DummyVecEnv([lambda: make_env(args.env)])
+    if getattr(args, "normalize", False):
+        env = VecNormalize(env)  # SB3 defaults (gamma 0.99 = both algorithms' default gamma)
     return adapter.ALGO("MlpPolicy", env, seed=seed, device=args.device,
                         policy_kwargs=policy_kwargs, verbose=0, **kwargs)
+
+
+# ----------------------------------------------------------------------------- normalisation
+
+def _rms_state(rms) -> dict:
+    return {"mean": np.array(rms.mean, copy=True), "var": np.array(rms.var, copy=True), "count": float(rms.count)}
+
+
+def _load_rms(rms, s: dict) -> None:
+    rms.mean, rms.var, rms.count = np.array(s["mean"], copy=True), np.array(s["var"], copy=True), s["count"]
+
+
+def norm_state(model) -> dict | None:
+    """VecNormalize running statistics (part of an individual's state), or None if not normalised."""
+    vn = model.get_vec_normalize_env()
+    if vn is None:
+        return None
+    return {"obs_rms": _rms_state(vn.obs_rms), "ret_rms": _rms_state(vn.ret_rms)}
+
+
+def load_norm_state(model, s: dict | None) -> None:
+    vn = model.get_vec_normalize_env()
+    if (vn is None) != (s is None):
+        raise RuntimeError("checkpoint and model disagree on observation/reward normalisation")
+    if vn is not None:
+        _load_rms(vn.obs_rms, s["obs_rms"])
+        _load_rms(vn.ret_rms, s["ret_rms"])
+
+
+def make_eval_env(args, model):
+    """Evaluation env. With normalisation: frozen statistics, raw rewards (Monitor inside reports
+    unnormalised returns either way). Call sync_eval_env before each use."""
+    env = DummyVecEnv([lambda: make_env(args.env)])
+    if model.get_vec_normalize_env() is not None:
+        env = VecNormalize(env, training=False, norm_reward=False)
+        sync_eval_env(env, model)
+    return env
+
+
+def sync_eval_env(eval_env, model) -> None:
+    vn = model.get_vec_normalize_env()
+    if vn is not None:
+        eval_env.obs_rms = copy.deepcopy(vn.obs_rms)
 
 
 # ----------------------------------------------------------------------------- mutations
@@ -260,36 +359,39 @@ def evaluate(model, eval_env, seed: int, n_episodes: int) -> tuple[float, float]
 
 
 def run_job(job: dict, cfg: dict) -> dict:
-    """Build/restore one individual, optionally mutate it, train, evaluate, checkpoint."""
+    """Build/restore one replica, optionally mutate it, train, evaluate, checkpoint."""
     args = argparse.Namespace(**cfg)
     adapter = adapter_for(args.algo)
     t0 = time.time()
-    seeds = {"train_seed": derive_seed(args.seed, SEED_TRAIN, job["gen"], job["uid"]),
-             "eval_seed": derive_seed(args.seed, SEED_EVAL, job["gen"]),  # shared within a generation
-             "mutation_seed": None}
+    uid, r, gen = job["uid"], job["replica"], job["gen"]
+    seeds = {"train_seed": derive_seed(args.seed, SEED_TRAIN, gen, uid, r),
+             "eval_seed": derive_seed(args.seed, SEED_EVAL, gen),  # shared within a generation
+             "mutation_seed": None, "init_seed": None}
     model = make_model(args, seed=seeds["train_seed"])
     mutation = None
     if job["src"] is not None:
         state = torch.load(job["src"], map_location=args.device, weights_only=False)
         adapter.restore(model, state)
+        load_norm_state(model, state.get("vecnorm"))
         del state  # free the loaded copy before training
         if job["mutate"]:
-            seeds["mutation_seed"] = derive_seed(args.seed, SEED_MUTATE, job["uid"])
-            rng = random.Random(seeds["mutation_seed"])
-            m = pick_mutation(adapter, model, job["caps"], args, rng)
+            # the choice depends only on the shared architecture and a per-individual seed, so all
+            # replicas get the same mutation; new units' random weights differ per replica
+            seeds["mutation_seed"] = derive_seed(args.seed, SEED_MUTATE, uid)
+            seeds["init_seed"] = derive_seed(args.seed, SEED_MUTATE_INIT, uid, r)
+            m = pick_mutation(adapter, model, job["caps"], args, random.Random(seeds["mutation_seed"]))
             if m is not None:
-                adapter.apply_mutation(model, m, seed=rng.randrange(2**31), mode=args.mode, adam=args.adam)
+                adapter.apply_mutation(model, m, seed=seeds["init_seed"], mode=args.mode, adam=args.adam)
                 mutation = asdict(m)
 
     model.learn(args.steps_per_gen, reset_num_timesteps=False)
 
-    eval_env = DummyVecEnv([lambda: make_env(args.env)])
-    fitness, fitness_std = evaluate(model, eval_env, seed=seeds["eval_seed"],
-                                    n_episodes=args.eval_episodes)
+    eval_env = make_eval_env(args, model)
+    ret, ret_std = evaluate(model, eval_env, seed=seeds["eval_seed"], n_episodes=args.eval_episodes)
     eval_env.close()
 
-    torch.save(adapter.snapshot(model), job["dst"])
-    info = {"fitness": fitness, "fitness_std": fitness_std, "num_timesteps": model.num_timesteps,
+    torch.save({**adapter.snapshot(model), "vecnorm": norm_state(model)}, job["dst"])
+    info = {"replica": r, "return": ret, "return_std": ret_std, "num_timesteps": model.num_timesteps,
             "mutation": mutation, **seeds, "seconds": time.time() - t0, **adapter.arch_summary(model)}
     model.env.close()
     return info
@@ -323,7 +425,7 @@ def plot(record: dict, base: Path) -> None:
     mean = np.array([g["mean"] for g in record["generations"]])
     std = np.array([g["std"] for g in record["generations"]])
     best = np.array([g["best"] for g in record["generations"]])
-    n = record["config"]["eval_episodes"]
+    cfg = record["config"]
 
     fig, ax = plt.subplots(figsize=(7, 4))
     ax.plot(gens, mean, marker="o", label="population mean")
@@ -331,8 +433,8 @@ def plot(record: dict, base: Path) -> None:
     # Upward-biased: the best of a noisy evaluation is selected
     ax.plot(gens, best, marker="s", linestyle="--", label="best individual")
     ax.set_xlabel("generation")
-    ax.set_ylabel(f"return (mean of {n} eval episodes)")
-    ax.set_title(f"{record['config']['env']}: {record['config']['algo'].upper()} + morphism evolution")
+    ax.set_ylabel(f"fitness ({cfg['fitness_agg']} over {cfg['replicas']} replicas)")
+    ax.set_title(f"{cfg['env']}: {cfg['algo'].upper()} + morphism evolution")
     ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     ax.grid(alpha=0.3)
     ax.legend()
@@ -343,13 +445,37 @@ def plot(record: dict, base: Path) -> None:
 
 # ----------------------------------------------------------------------------- main
 
+def _check_replicas_agree(ind: Individual) -> None:
+    """All replicas of an individual must share architecture and mutation."""
+    archs = {(ri["actor"], ri["critic"]) for ri in ind.rinfo}
+    muts = {json.dumps(ri["mutation"], sort_keys=True) for ri in ind.rinfo}
+    if len(archs) != 1 or len(muts) != 1:
+        raise RuntimeError(f"replicas of individual {ind.uid} diverged: {archs} {muts}")
+
+
+def _individual_record(ind: Individual, args) -> dict:
+    r0 = ind.rinfo[0]
+    windows = [float(np.mean(h[-args.fitness_window:])) for h in ind.hist]
+    replicas = [{"replica": ri["replica"], "return": ri["return"], "return_std": ri["return_std"],
+                 "window_fitness": w, "eval_history": list(h), "num_timesteps": ri["num_timesteps"],
+                 "train_seed": ri["train_seed"], "eval_seed": ri["eval_seed"],
+                 "mutation_seed": ri["mutation_seed"], "init_seed": ri["init_seed"],
+                 "seconds": ri["seconds"]}
+                for ri, w, h in zip(ind.rinfo, windows, ind.hist)]
+    # top-level architecture/history fields as before (replica 0), so replay_schedule.py works
+    return {"uid": ind.uid, "parent": ind.parent, "fitness": ind.fitness, "mutation": r0["mutation"],
+            "actor": r0["actor"], "critic": r0["critic"], "n_params_actor": r0["n_params_actor"],
+            "n_params_critic": r0["n_params_critic"], "history": r0["history"], "replicas": replicas}
+
+
 def main() -> None:
     args = parse_args()
     cfg = vars(args)
+    k = args.replicas
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out = Path("results")
-    out.mkdir(exist_ok=True)
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
     base = out / f"evo_{args.algo}_{args.env}_{stamp}"
     ckpt_dir = Path(f"{base}_ckpt")
     ckpt_dir.mkdir()
@@ -357,16 +483,20 @@ def main() -> None:
     caps = size_caps(args)
     record = {"config": cfg, "git_commit": git_commit(), "started": stamp, "versions": library_versions(),
               "size_caps": caps, "checkpoints": str(ckpt_dir), "generations": []}
-    print(f"{args.algo.upper()} on {args.env}: pop {args.pop}, {args.generations} generations x "
-          f"{args.steps_per_gen} steps, {args.workers} worker processes, adam={args.adam}, "
+    print(f"{args.algo.upper()} on {args.env}: pop {args.pop} x {k} replicas, {args.generations} generations x "
+          f"{args.steps_per_gen} steps, fitness = {args.fitness_agg} over replicas of mean of last "
+          f"{args.fitness_window} evals, {args.workers} worker processes, adam={args.adam}, "
           f"master seed {args.seed}{' (given)' if args.seed_was_given else ' (random)'}", flush=True)
+    print(f"SB3 default hyperparameters; normalize={args.normalize}, activation={args.activation}"
+          + (f", n_steps={args.n_steps}" if args.algo == "ppo" else
+             f", learning_starts={args.learning_starts}, buffer_size={args.buffer_size}"), flush=True)
     if args.threads != 1:
         print("WARNING: --threads > 1 can make CPU results non-reproducible", flush=True)
 
-    pop = [Individual(uid, None) for uid in range(args.pop)]
+    pop = [Individual(uid, None, k) for uid in range(args.pop)]
     next_uid = args.pop
     t_start = time.time()
-    total_jobs = args.generations * args.pop
+    total_jobs = args.generations * args.pop * k
 
     # max_tasks_per_child=1: a fresh process per job, so no memory carries over between jobs
     with ProcessPoolExecutor(max_workers=args.workers, mp_context=mp.get_context("spawn"),
@@ -376,24 +506,31 @@ def main() -> None:
             t0 = time.time()
             futures = {}
             for ind in pop:
-                job = {"uid": ind.uid, "gen": gen, "src": ind.src, "mutate": ind.mutate, "caps": caps,
-                       "dst": str(ckpt_dir / f"{ind.uid}_g{gen}.pt")}
-                futures[pool.submit(run_job, job, cfg)] = ind
+                for r in range(k):
+                    dst = str(ckpt_dir / f"{ind.uid}_r{r}_g{gen}.pt")
+                    job = {"uid": ind.uid, "replica": r, "gen": gen, "src": ind.src[r],
+                           "mutate": ind.mutate, "caps": caps, "dst": dst}
+                    futures[pool.submit(run_job, job, cfg)] = (ind, r, dst)
 
-            for k, fut in enumerate(as_completed(futures), 1):
-                ind = futures[fut]
-                ind.info = fut.result()
-                ind.fitness = ind.info["fitness"]
-                ind.ckpt = str(ckpt_dir / f"{ind.uid}_g{gen}.pt")
-                done = gen * args.pop + k
+            for n_done, fut in enumerate(as_completed(futures), 1):
+                ind, r, dst = futures[fut]
+                ind.rinfo[r] = fut.result()
+                ind.ckpt[r] = dst
+                done = gen * args.pop * k + n_done
                 elapsed = time.time() - t_start
-                eta = elapsed / done * (total_jobs - done)
-                print(f"  gen {gen + 1}/{args.generations}  individual {k}/{args.pop} done "
-                      f"(uid {ind.uid})  return {ind.fitness:8.1f}  "
-                      f"elapsed {_fmt(elapsed)}  ETA {_fmt(eta)}", flush=True)
+                print(f"  gen {gen + 1}/{args.generations}  job {n_done}/{args.pop * k} done "
+                      f"(uid {ind.uid} replica {r})  return {ind.rinfo[r]['return']:8.1f}  "
+                      f"elapsed {_fmt(elapsed)}  ETA {_fmt(elapsed / done * (total_jobs - done))}", flush=True)
 
             for f in ckpt_dir.glob(f"*_g{gen - 1}.pt"):  # no longer needed by anyone
                 f.unlink()
+
+            for ind in pop:
+                _check_replicas_agree(ind)
+                for r in range(k):
+                    ind.hist[r].append(ind.rinfo[r]["return"])
+                windows = [np.mean(h[-args.fitness_window:]) for h in ind.hist]
+                ind.fitness = aggregate(windows, args.fitness_agg)
 
             pop.sort(key=lambda i: i.fitness, reverse=True)
             fits = np.array([i.fitness for i in pop])
@@ -403,31 +540,33 @@ def main() -> None:
                 "mean": float(fits.mean()), "std": float(fits.std()),
                 "median": float(np.median(fits)), "best": float(fits.max()),
                 "seconds": time.time() - t0,
-                "individuals": [{"uid": i.uid, "parent": i.parent, **i.info} for i in pop],
+                "individuals": [_individual_record(i, args) for i in pop],
             })
             save(record, base)
             g = record["generations"][-1]
             b = g["individuals"][0]
-            print(f"gen {gen + 1:3d}/{args.generations}  mean {g['mean']:9.1f} ± {g['std']:7.1f}  "
-                  f"best {g['best']:9.1f}  ({_fmt(g['seconds'])})  "
-                  f"best arch: actor [{b['actor']}] critic [{b['critic']}]", flush=True)
+            print(f"gen {gen + 1:3d}/{args.generations}  fitness mean {g['mean']:9.1f} ± {g['std']:7.1f}  "
+                  f"best {g['best']:9.1f} (replicas {[round(x['window_fitness']) for x in b['replicas']]})  "
+                  f"({_fmt(g['seconds'])})  best arch: actor [{b['actor']}] critic [{b['critic']}]", flush=True)
 
             if gen == args.generations - 1:
                 break
             survivors = pop[:args.survivors]
             for dead in pop[args.survivors:]:
-                Path(dead.ckpt).unlink()
+                for c in dead.ckpt:
+                    Path(c).unlink()
             for s in survivors:
-                s.src, s.mutate = s.ckpt, False
+                s.src, s.mutate = list(s.ckpt), False
             children = []
-            for k in range(args.pop - args.survivors):
-                parent = survivors[k % len(survivors)]
-                children.append(Individual(next_uid, parent.uid, src=parent.ckpt, mutate=True))
+            for j in range(args.pop - args.survivors):
+                parent = survivors[j % len(survivors)]
+                children.append(Individual(next_uid, parent.uid, k, mutate=True, src=list(parent.ckpt),
+                                           hist=[list(h) for h in parent.hist]))
                 next_uid += 1
             pop = survivors + children
 
     print(f"Results: {base}.json / .txt / .png  (final checkpoints in {ckpt_dir})")
-    plot(record, base)
+    #plot(record, base)
 
 
 if __name__ == "__main__":

@@ -1,22 +1,24 @@
-"""Re-plot and re-summarize a finished replay_schedule.py run without retraining anything.
+"""Re-plot a finished replay_schedule.py run without retraining anything.
 
 Reads results/replay_<...>.json and writes, next to it (the original files are not touched):
   <stem>_replot_<timestamp>.png       mean over seeds, 95% bootstrap CI
   <stem>_replot_<timestamp>_iqm.png   IQM over seeds, 95% bootstrap CI
-  <stem>_replot_<timestamp>.txt/.json mean and IQM summary (final return, AUC, paired vs schedule)
-Both figures are shown at the end.
+The summary (mean and IQM of final return and AUC, paired comparisons against schedule) is
+printed to the console only. Both figures are shown at the end unless --no-show is given.
 
 Bootstrap seeds derive from the replay's own master seed if the file has one, so the numbers
 match what replay_schedule.py would print. Older files without one get a random bootstrap master
-seed, which is printed and stored (pass --bootstrap-seed to reproduce a re-plot).
+seed. Either way, the seed and the source file are printed and stored in the PNGs' metadata
+(read them with e.g. PIL: Image.open(path).text); pass --bootstrap-seed to reproduce a re-plot.
 
 Run from the repo root:
   python plot_replay.py results/replay_sac_Hopper-v5_<timestamp>.json
-  python plot_replay.py <json> --conditions schedule fixed_max final_scratch
+  python plot_replay.py <json> --conditions schedule baseline final_scratch
 """
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 from datetime import datetime
 from pathlib import Path
@@ -70,36 +72,38 @@ def load(path: Path, conditions: list[str] | None, bootstrap_seed: int | None) -
     return {**rec, "config": cfg, "results": [r for r in results if r["condition"] in conds]}, source
 
 
-def write_summary(record: dict, summary: dict, base: Path, src: Path, seed_source: str) -> None:
-    out = {"source": str(src), "git_commit": git_commit(), "created": datetime.now().isoformat(timespec="seconds"),
-           "bootstrap_seed": record["config"]["replay_seed"], "bootstrap_seed_source": seed_source,
-           "conditions": record["config"]["conditions"], "summary": summary}
-    Path(f"{base}.json").write_text(json.dumps(out, indent=2))
-    lines = [f"source:          {src}",
-             f"bootstrap seed:  {out['bootstrap_seed']} ({seed_source})",
-             f"git commit:      {out['git_commit']}",
-             f"conditions:      {', '.join(out['conditions'])}", ""]
+def print_summary(summary: dict, src: Path, master: int, seed_source: str, conds: list[str]) -> None:
+    print(f"source:          {src}")
+    print(f"bootstrap seed:  {master} ({seed_source})")
+    print(f"conditions:      {', '.join(conds)}\n")
     for k, v in summary.items():
         lo, hi = v["ci95"]
         extra = f"  P(schedule better) {v['p_better']:.2f}" if "p_better" in v else ""
-        lines.append(f"{k:36s} {v['stat']:4s} {v['estimate']:9.1f}  95% CI [{lo:9.1f}, {hi:9.1f}]  "
-                     f"n={v['n']}{extra}")
-    Path(f"{base}.txt").write_text("\n".join(lines) + "\n")
-    print("\n".join(lines))
+        print(f"{k:36s} {v['stat']:4s} {v['estimate']:9.1f}  95% CI [{lo:9.1f}, {hi:9.1f}]  "
+              f"n={v['n']}{extra}")
 
 
 def main() -> None:
     cli = parse_args()
     src = Path(cli.replay_json)
     record, seed_source = load(src, cli.conditions, cli.bootstrap_seed)
+    cfg = record["config"]
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     base = src.with_name(f"{src.stem}_replot_{stamp}")
 
-    summary = summarize(record["results"], record["config"]["conditions"], record["config"]["replay_seed"])
-    write_summary(record, summary, base, src, seed_source)
-    plot_curves(record, f"{base}.png", "mean")
-    plot_curves(record, f"{base}_iqm.png", "iqm")
-    print(f"\nWritten: {base}.png / _iqm.png / .txt / .json")
+    summary = summarize(record["results"], cfg["conditions"], cfg["replay_seed"])
+    print_summary(summary, src, cfg["replay_seed"], seed_source, cfg["conditions"])
+
+    meta = {"Source": str(src), "Description": f"bootstrap seed {cfg['replay_seed']} ({seed_source}); "
+            f"conditions: {', '.join(cfg['conditions'])}; git commit: {git_commit()}"}
+    kwargs = {"metadata": meta}
+    if "metadata" not in inspect.signature(plot_curves).parameters:  # older replay_schedule.py
+        kwargs = {}
+        print("\nNOTE: your replay_schedule.py is an older version; the PNGs are saved without "
+              "metadata, so note the bootstrap seed printed above.")
+    plot_curves(record, f"{base}.png", "mean", **kwargs)
+    plot_curves(record, f"{base}_iqm.png", "iqm", **kwargs)
+    print(f"\nWritten: {base}.png / _iqm.png")
     if not cli.no_show:
         plt.show()
 
