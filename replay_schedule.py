@@ -394,7 +394,7 @@ def main() -> None:
     save(record, base)
     print(Path(f"{base}.txt").read_text())
     print(f"Results: {base}.json / .txt / .png / _iqm.png")
-    plot(record, base)
+    #plot(record, base)
 
 
 if __name__ == "__main__":

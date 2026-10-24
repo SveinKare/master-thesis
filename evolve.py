@@ -8,8 +8,11 @@ Each generation:
      individuals in a generation get the same episode seeds, so they face the same start states,
   3. fitness of an individual = --fitness-agg (IQM or mean) over its replicas of each replica's
      mean of its last --fitness-window evaluations,
-  4. the top --survivors are kept, and children are made from them round-robin until the
-     population is full again.
+  4. selection (--selection, see selection.py): the top --survivors are kept, and pop - survivors
+     children are made from parents chosen by the selection method (default: fitness-proportional,
+     drawn from the whole population with replacement). Each generation's survivors, parents and
+     selection probabilities are stored in the results; the selection RNG is seeded from the
+     master seed and the generation.
 
 A child's replica r copies the trained state of its parent's replica r (weights, optimizer state,
 step counters, evaluation history, and for SAC the entropy coefficient and replay buffer). The
@@ -85,6 +88,7 @@ from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 from torch import nn
 
+import selection
 from morph import ops
 from morph.sb3_sac import ADAM_MODES
 
@@ -94,7 +98,7 @@ FITNESS_AGGS = ("iqm", "mean")
 
 # Purposes for derive_seed; never reuse a number for a different purpose
 # (replay_schedule.py uses 5 for bootstrap seeds)
-SEED_TRAIN, SEED_EVAL, SEED_MUTATE, SEED_RUN, SEED_MUTATE_INIT = 1, 2, 3, 4, 6
+SEED_TRAIN, SEED_EVAL, SEED_MUTATE, SEED_RUN, SEED_MUTATE_INIT, SEED_SELECT = 1, 2, 3, 4, 6, 7
 
 
 def adapter_for(algo: str):
@@ -165,7 +169,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--algo", choices=sorted(ADAPTERS), default="sac")
     p.add_argument("--env", default="Hopper-v5")
     p.add_argument("--pop", type=int, default=8)
-    p.add_argument("--survivors", type=int, default=4)
+    p.add_argument("--survivors", type=int, default=4,
+                   help="individuals kept each generation (the best ones; all methods are elitist)")
+    p.add_argument("--selection", choices=sorted(selection.METHODS), default="proportional",
+                   help="how parents of the new children are chosen (see selection.py)")
+    p.add_argument("--tournament-size", type=int, default=3, help="for --selection tournament")
     p.add_argument("--generations", type=int, default=12)
     p.add_argument("--steps-per-gen", type=int, default=None,
                    help="default: 25000 (SAC), 12 * --n-steps (PPO)")
@@ -202,8 +210,8 @@ def parse_args() -> argparse.Namespace:
     args = p.parse_args()
     if not 1 <= args.survivors < args.pop:
         p.error("need 1 <= survivors < pop")
-    if args.replicas < 1 or args.fitness_window < 1:
-        p.error("--replicas and --fitness-window must be >= 1")
+    if args.replicas < 1 or args.fitness_window < 1 or args.tournament_size < 1:
+        p.error("--replicas, --fitness-window and --tournament-size must be >= 1")
     if args.steps_per_gen is None:
         args.steps_per_gen = 25_000 if args.algo == "sac" else 12 * args.n_steps
     multiple = adapter_for(args.algo).step_multiple(args)
@@ -551,22 +559,37 @@ def main() -> None:
 
             if gen == args.generations - 1:
                 break
-            survivors = pop[:args.survivors]
-            for dead in pop[args.survivors:]:
-                for c in dead.ckpt:
-                    Path(c).unlink()
+            sel_seed = derive_seed(args.seed, SEED_SELECT, gen)
+            sel = selection.select(args.selection, [i.fitness for i in pop], args.survivors,
+                                   args.pop - args.survivors, np.random.default_rng(sel_seed),
+                                   tournament_size=args.tournament_size)
+            survivors = [pop[i] for i in sel.survivors]
+            parents = [pop[i] for i in sel.parents]
+            g["selection"] = {
+                "method": args.selection, "seed": sel_seed,
+                "survivors": [s.uid for s in survivors], "parents": [q.uid for q in parents],
+                "probabilities": None if sel.probabilities is None else
+                [[ind.uid, prob] for ind, prob in zip(pop, sel.probabilities)]}
+            save(record, base)
+            print(f"  selection ({args.selection}): survivors {g['selection']['survivors']}, "
+                  f"parents {g['selection']['parents']}", flush=True)
+
+            keep = {id(x) for x in survivors + parents}  # a parent's checkpoint is needed by its child
+            for ind in pop:
+                if id(ind) not in keep:
+                    for c in ind.ckpt:
+                        Path(c).unlink()
             for s in survivors:
                 s.src, s.mutate = list(s.ckpt), False
             children = []
-            for j in range(args.pop - args.survivors):
-                parent = survivors[j % len(survivors)]
+            for parent in parents:
                 children.append(Individual(next_uid, parent.uid, k, mutate=True, src=list(parent.ckpt),
                                            hist=[list(h) for h in parent.hist]))
                 next_uid += 1
             pop = survivors + children
 
     print(f"Results: {base}.json / .txt / .png  (final checkpoints in {ckpt_dir})")
-    #plot(record, base)
+    plot(record, base)
 
 
 if __name__ == "__main__":
