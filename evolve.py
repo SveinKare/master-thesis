@@ -589,7 +589,7 @@ def main() -> None:
             pop = survivors + children
 
     print(f"Results: {base}.json / .txt / .png  (final checkpoints in {ckpt_dir})")
-    plot(record, base)
+    #plot(record, base)
 
 
 if __name__ == "__main__":
