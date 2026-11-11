@@ -24,7 +24,8 @@ starts; if it is already taken (e.g. two jobs started in the same second), _2, _
 
 Statistics: mean and IQM (interquartile mean: middle 50% of seeds) of final return and AUC per
 condition, plus paired comparisons against schedule, all with 95% bootstrap CIs. Two plots:
-<base>.png (mean over seeds) and <base>_iqm.png (IQM over seeds), shown together at the end.
+<base>.png (mean over seeds) and <base>_iqm.png (IQM over seeds), saved at the end and only shown
+with --show.
 
 Works for SAC and PPO runs (the algorithm is read from the evolution run's config). For PPO,
 --total-steps and --eval-every must be multiples of the rollout length (n_steps).
@@ -36,6 +37,9 @@ Seeds: --seeds N gives N random training seeds. They, the evaluation episode see
 bootstrap seeds are derived from a master seed drawn from OS entropy (pass --seed only to
 reproduce a stored replay). Within seed i, all conditions share the training seed and the
 evaluation episodes. Seeds are fixed before jobs go to workers, and all are stored in the results.
+
+Normalisation follows the evolution run (runs made before it existed: off); --normalize on|off
+overrides it for all conditions, and the evolution run's setting is kept as normalize_evo.
 
 Optimizer state at mutations follows the evolution run's --adam setting (runs made before that
 option existed used "reset"); --adam overrides it. With "reset", the schedule gets optimizer
@@ -273,10 +277,12 @@ def plot_curves(record: dict, path: str, stat: str, metadata: dict | None = None
     fig.savefig(path, dpi=150, metadata=metadata)  # PNG text chunks, e.g. seeds and source
 
 
-def plot(record: dict, base: Path) -> None:
+def plot(record: dict, base: Path, show: bool = False) -> None:
     plot_curves(record, f"{base}.png", "mean")
     plot_curves(record, f"{base}_iqm.png", "iqm")
-    plt.show()  # shows both figures
+    if show:
+        plt.show()  # shows both figures
+    plt.close("all")
 
 
 # ----------------------------------------------------------------------------- main
@@ -291,6 +297,8 @@ def parse_args() -> argparse.Namespace:
                    help="master seed; only for reproducing a stored replay (default: random)")
     p.add_argument("--adam", choices=ADAM_MODES, default=None,
                    help="optimizer state at mutations (default: the evolution run's setting)")
+    p.add_argument("--normalize", choices=("evo", "on", "off"), default="evo",
+                   help="observation/reward normalisation for all conditions (default: the evolution run's setting)")
     p.add_argument("--total-steps", type=int, default=None,
                    help="training steps per run (default: the lineage length, generations * "
                         "steps-per-gen). Longer runs keep the final architecture after the schedule ends")
@@ -300,6 +308,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eval-episodes", type=int, default=None, help="default: same as the run")
     p.add_argument("--out-dir", default="results", help="directory for results (created if missing)")
     p.add_argument("--workers", type=int, default=None)
+    p.add_argument("--show", action="store_true", help="show the plots at the end (they are always saved)")
     return p.parse_args()
 
 
@@ -326,6 +335,12 @@ def main() -> None:
 
     cfg.setdefault("algo", "sac")        # runs made before --algo existed were SAC
     cfg.setdefault("normalize", False)   # runs made before normalisation existed
+    cfg["normalize_evo"] = cfg["normalize"]
+    if cli.normalize != "evo":
+        cfg["normalize"] = cli.normalize == "on"
+        if cfg["normalize"] != cfg["normalize_evo"]:
+            print(f"NOTE: the evolution run used normalize={cfg['normalize_evo']}; this replay uses "
+                  f"normalize={cfg['normalize']} for all conditions.", flush=True)
     if cfg.get("hyperparams") == "zoo":
         raise SystemExit("this evolution run used RL Zoo hyperparameters, which this version no longer "
                          f"supports; replay it with the code at its recorded git commit ({evo.get('git_commit')})")
@@ -394,7 +409,7 @@ def main() -> None:
     save(record, base)
     print(Path(f"{base}.txt").read_text())
     print(f"Results: {base}.json / .txt / .png / _iqm.png")
-    #plot(record, base)
+    plot(record, base, show=cli.show)
 
 
 if __name__ == "__main__":
