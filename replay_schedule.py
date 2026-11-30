@@ -38,8 +38,10 @@ bootstrap seeds are derived from a master seed drawn from OS entropy (pass --see
 reproduce a stored replay). Within seed i, all conditions share the training seed and the
 evaluation episodes. Seeds are fixed before jobs go to workers, and all are stored in the results.
 
-Normalisation follows the evolution run (runs made before it existed: off); --normalize on|off
-overrides it for all conditions, and the evolution run's setting is kept as normalize_evo.
+Observation and reward normalisation each follow the evolution run (runs made before normalisation
+existed: off; runs with the older single "normalize" flag: that value for both). --norm-obs on|off
+and --norm-reward on|off override them for all conditions; the evolution run's settings are kept
+as norm_obs_evo / norm_reward_evo.
 
 Optimizer state at mutations follows the evolution run's --adam setting (runs made before that
 option existed used "reset"); --adam overrides it. With "reset", the schedule gets optimizer
@@ -65,7 +67,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from evolve import (SEED_EVAL, SEED_RUN, _default_workers, _fmt, _init_worker, adapter_for, derive_seed,
-                    evaluate, git_commit, library_versions, make_eval_env, make_model, random_seed,
+                    evaluate, git_commit, library_versions, make_eval_env, make_model, norm_flags, random_seed,
                     sync_eval_env)
 from morph.sb3_sac import ADAM_MODES, Mutation
 
@@ -297,8 +299,10 @@ def parse_args() -> argparse.Namespace:
                    help="master seed; only for reproducing a stored replay (default: random)")
     p.add_argument("--adam", choices=ADAM_MODES, default=None,
                    help="optimizer state at mutations (default: the evolution run's setting)")
-    p.add_argument("--normalize", choices=("evo", "on", "off"), default="evo",
-                   help="observation/reward normalisation for all conditions (default: the evolution run's setting)")
+    p.add_argument("--norm-obs", choices=("evo", "on", "off"), default="evo",
+                   help="observation normalisation for all conditions (default: the evolution run's setting)")
+    p.add_argument("--norm-reward", choices=("evo", "on", "off"), default="evo",
+                   help="reward normalisation for all conditions (default: the evolution run's setting)")
     p.add_argument("--total-steps", type=int, default=None,
                    help="training steps per run (default: the lineage length, generations * "
                         "steps-per-gen). Longer runs keep the final architecture after the schedule ends")
@@ -334,13 +338,14 @@ def main() -> None:
     schedule = lineage_schedule(evo, uid)
 
     cfg.setdefault("algo", "sac")        # runs made before --algo existed were SAC
-    cfg.setdefault("normalize", False)   # runs made before normalisation existed
-    cfg["normalize_evo"] = cfg["normalize"]
-    if cli.normalize != "evo":
-        cfg["normalize"] = cli.normalize == "on"
-        if cfg["normalize"] != cfg["normalize_evo"]:
-            print(f"NOTE: the evolution run used normalize={cfg['normalize_evo']}; this replay uses "
-                  f"normalize={cfg['normalize']} for all conditions.", flush=True)
+    evo_flags = dict(zip(("norm_obs", "norm_reward"), norm_flags(cfg)))  # handles older configs
+    cfg.pop("normalize", None)
+    for key, choice in (("norm_obs", cli.norm_obs), ("norm_reward", cli.norm_reward)):
+        cfg[f"{key}_evo"] = evo_flags[key]
+        cfg[key] = evo_flags[key] if choice == "evo" else choice == "on"
+        if cfg[key] != evo_flags[key]:
+            print(f"NOTE: the evolution run used {key}={evo_flags[key]}; this replay uses "
+                  f"{key}={cfg[key]} for all conditions.", flush=True)
     if cfg.get("hyperparams") == "zoo":
         raise SystemExit("this evolution run used RL Zoo hyperparameters, which this version no longer "
                          f"supports; replay it with the code at its recorded git commit ({evo.get('git_commit')})")
@@ -382,7 +387,7 @@ def main() -> None:
               "schedule": schedule, "results": []}
     print(f"Replaying {cfg['algo'].upper()} uid {uid} ({len(schedule)} mutations) from {cli.evo_json}: "
           f"{len(cli.conditions)} conditions x {cli.seeds} seeds = {len(jobs)} runs of "
-          f"{cfg['total_steps']} steps (lineage {lineage}), adam={cfg['adam']}, normalize={cfg['normalize']}, "
+          f"{cfg['total_steps']} steps (lineage {lineage}), adam={cfg['adam']}, norm_obs={cfg['norm_obs']}, norm_reward={cfg['norm_reward']}, "
           f"master seed {cfg['replay_seed']}{' (given)' if cli.seed is not None else ' (random)'}, "
           f"{workers} worker processes", flush=True)
     if cfg["threads"] != 1:

@@ -28,11 +28,13 @@ IQM drops floor(k/4) replicas at each end, so with fewer than 4 replicas it equa
 --algo picks the algorithm; everything algorithm-specific lives in morph/sb3_sac.py and
 morph/sb3_ppo.py. All other hyperparameters are SB3's defaults.
 
-Normalisation (default on; --no-normalize turns it off): observations and rewards are normalised
-with SB3's VecNormalize at its defaults (running statistics computed online from the agent's own
-experience; clip 10; gamma 0.99, the default gamma of both algorithms). The statistics are part of
-each replica's state (saved, restored and inherited). Evaluation uses frozen statistics and reports
-raw returns.
+Normalisation: observations and rewards are normalised separately, both on by default
+(--no-norm-obs / --no-norm-reward turn them off). Either uses SB3's VecNormalize at its defaults
+(running statistics computed online from the agent's own experience; clip 10; reward scaling by
+the running std of the discounted return with gamma 0.99, the default gamma of both algorithms).
+The statistics in use are part of each replica's state (saved, restored and inherited). Evaluation
+uses frozen observation statistics (if observations are normalised) and reports raw returns.
+Configs from before this split have a single "normalize" flag; it is read as both settings.
 
 PPO notes: --steps-per-gen must be a multiple of --n-steps (default 24576 = 12 rollouts of 2048);
 PPO's default Tanh activation does not allow `deepen` (use --activation relu).
@@ -51,7 +53,8 @@ reset at the start of each generation. Every job runs in a fresh process. SAC ch
 only the filled part of the replay buffer, and float64 observations are stored as float32.
 
 Results go to <out-dir>/evo_<algo>_<env>_<timestamp>.json/.txt/.png and are rewritten after every
-generation. The plot is shown when the run ends. Checkpoints of the final population are kept.
+generation. The plot is saved at the end and only shown with --show. Checkpoints of the final
+population are kept.
 
 Run from the repo root:
   python evolve.py                                    # SAC on Hopper-v5 (needs gymnasium[mujoco])
@@ -193,8 +196,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--mode", choices=ops.MODES, default="zero", help="init of new units")
     p.add_argument("--adam", choices=ADAM_MODES, default="keep",
                    help="optimizer state across a mutation (keep: carry over for existing weights)")
-    p.add_argument("--no-normalize", dest="normalize", action="store_false",
-                   help="turn off observation/reward normalisation (VecNormalize)")
+    p.add_argument("--norm-obs", action=argparse.BooleanOptionalAction, default=True,
+                   help="normalise observations with running statistics (VecNormalize)")
+    p.add_argument("--norm-reward", action=argparse.BooleanOptionalAction, default=True,
+                   help="scale rewards by the running std of the discounted return (VecNormalize)")
     p.add_argument("--buffer-size", type=int, default=None,
                    help="SAC only. Default: generations * steps-per-gen (i.e. never overwrites)")
     p.add_argument("--learning-starts", type=int, default=100, help="SAC only")
@@ -207,6 +212,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--workers", type=int, default=None,
                    help="parallel processes (default: available cores, at most pop * replicas)")
     p.add_argument("--threads", type=int, default=1, help="torch CPU threads per worker")
+    p.add_argument("--show", action="store_true", help="show the plot at the end (it is always saved)")
     args = p.parse_args()
     if not 1 <= args.survivors < args.pop:
         p.error("need 1 <= survivors < pop")
@@ -263,7 +269,7 @@ def make_env(env_id: str) -> gym.Env:
 
 def make_model(args, seed: int, net_arch=None, buffer_size=None, baseline_arch: bool = False):
     """Fresh SB3 model for args.algo with SB3's default hyperparameters (older configs without
-    "algo"/"normalize" are SAC without normalisation).
+    "algo"/normalisation settings are SAC without normalisation).
 
     net_arch: hidden layers (default args.start_arch). baseline_arch=True instead uses SB3's own
     default network for the algorithm."""
@@ -277,13 +283,22 @@ def make_model(args, seed: int, net_arch=None, buffer_size=None, baseline_arch: 
     if act is not None:
         policy_kwargs["activation_fn"] = act
     env = DummyVecEnv([lambda: make_env(args.env)])
-    if getattr(args, "normalize", False):
-        env = VecNormalize(env)  # SB3 defaults (gamma 0.99 = both algorithms' default gamma)
+    norm_obs, norm_reward = norm_flags(args)
+    if norm_obs or norm_reward:  # SB3 defaults otherwise (gamma 0.99 = both algorithms' default gamma)
+        env = VecNormalize(env, norm_obs=norm_obs, norm_reward=norm_reward)
     return adapter.ALGO("MlpPolicy", env, seed=seed, device=args.device,
                         policy_kwargs=policy_kwargs, verbose=0, **kwargs)
 
 
 # ----------------------------------------------------------------------------- normalisation
+
+def norm_flags(cfg) -> tuple[bool, bool]:
+    """(normalise observations, normalise rewards) from a config dict or Namespace. Configs from
+    before the split have one "normalize" flag for both; configs without either: no normalisation."""
+    get = cfg.get if isinstance(cfg, dict) else (lambda k, d=None: getattr(cfg, k, d))
+    both = bool(get("normalize", False))
+    return bool(get("norm_obs", both)), bool(get("norm_reward", both))
+
 
 def _rms_state(rms) -> dict:
     return {"mean": np.array(rms.mean, copy=True), "var": np.array(rms.var, copy=True), "count": float(rms.count)}
@@ -298,31 +313,37 @@ def norm_state(model) -> dict | None:
     vn = model.get_vec_normalize_env()
     if vn is None:
         return None
-    return {"obs_rms": _rms_state(vn.obs_rms), "ret_rms": _rms_state(vn.ret_rms)}
+    return {"obs_rms": _rms_state(vn.obs_rms) if vn.norm_obs else None,
+            "ret_rms": _rms_state(vn.ret_rms) if vn.norm_reward else None}
 
 
 def load_norm_state(model, s: dict | None) -> None:
     vn = model.get_vec_normalize_env()
     if (vn is None) != (s is None):
         raise RuntimeError("checkpoint and model disagree on observation/reward normalisation")
-    if vn is not None:
-        _load_rms(vn.obs_rms, s["obs_rms"])
-        _load_rms(vn.ret_rms, s["ret_rms"])
+    if vn is None:
+        return
+    for key, on in (("obs_rms", vn.norm_obs), ("ret_rms", vn.norm_reward)):
+        if (s.get(key) is not None) != on:
+            raise RuntimeError(f"checkpoint and model disagree on normalisation ({key})")
+        if on:
+            _load_rms(getattr(vn, key), s[key])
 
 
 def make_eval_env(args, model):
-    """Evaluation env. With normalisation: frozen statistics, raw rewards (Monitor inside reports
-    unnormalised returns either way). Call sync_eval_env before each use."""
+    """Evaluation env. With observation normalisation: frozen statistics. Rewards are never
+    normalised here (Monitor inside reports raw returns either way). Call sync_eval_env before each use."""
     env = DummyVecEnv([lambda: make_env(args.env)])
-    if model.get_vec_normalize_env() is not None:
-        env = VecNormalize(env, training=False, norm_reward=False)
+    vn = model.get_vec_normalize_env()
+    if vn is not None and vn.norm_obs:
+        env = VecNormalize(env, training=False, norm_obs=True, norm_reward=False)
         sync_eval_env(env, model)
     return env
 
 
 def sync_eval_env(eval_env, model) -> None:
     vn = model.get_vec_normalize_env()
-    if vn is not None:
+    if vn is not None and vn.norm_obs and isinstance(eval_env, VecNormalize):
         eval_env.obs_rms = copy.deepcopy(vn.obs_rms)
 
 
@@ -428,7 +449,7 @@ def save(record: dict, base: Path) -> None:
     Path(f"{base}.txt").write_text("\n".join(lines) + "\n")
 
 
-def plot(record: dict, base: Path) -> None:
+def plot(record: dict, base: Path, show: bool = False) -> None:
     gens = [g["generation"] for g in record["generations"]]
     mean = np.array([g["mean"] for g in record["generations"]])
     std = np.array([g["std"] for g in record["generations"]])
@@ -448,7 +469,9 @@ def plot(record: dict, base: Path) -> None:
     ax.legend()
     fig.tight_layout()
     fig.savefig(f"{base}.png", dpi=150)
-    plt.show()
+    if show:
+        plt.show()
+    plt.close(fig)
 
 
 # ----------------------------------------------------------------------------- main
@@ -495,7 +518,7 @@ def main() -> None:
           f"{args.steps_per_gen} steps, fitness = {args.fitness_agg} over replicas of mean of last "
           f"{args.fitness_window} evals, {args.workers} worker processes, adam={args.adam}, "
           f"master seed {args.seed}{' (given)' if args.seed_was_given else ' (random)'}", flush=True)
-    print(f"SB3 default hyperparameters; normalize={args.normalize}, activation={args.activation}"
+    print(f"SB3 default hyperparameters; norm_obs={args.norm_obs}, norm_reward={args.norm_reward}, activation={args.activation}"
           + (f", n_steps={args.n_steps}" if args.algo == "ppo" else
              f", learning_starts={args.learning_starts}, buffer_size={args.buffer_size}"), flush=True)
     if args.threads != 1:
@@ -589,7 +612,7 @@ def main() -> None:
             pop = survivors + children
 
     print(f"Results: {base}.json / .txt / .png  (final checkpoints in {ckpt_dir})")
-    #plot(record, base)
+    plot(record, base, show=args.show)
 
 
 if __name__ == "__main__":
